@@ -1,7 +1,7 @@
 """parameters backend — parameter sets, one shared document per portal project.
 
 A set is one tool's parameters in one format (lilak-par, …), reused by every
-run that used exactly those values; logbook's logs point at the sets they ran
+run that used exactly those values; jobboard's jobs point at the sets they ran
 with. The parsing is parlib's (lilak_log/parlib), which knows nothing of rack.
 
 Besides the rack document and the files:

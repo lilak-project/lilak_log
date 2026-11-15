@@ -1,7 +1,7 @@
 /**
  * parameters — the declaration. A set is one tool's parameters in one format,
- * kept once and reused by every run that used exactly those values (a log in
- * logbook points at it: its `params`; here, `usedBy` lists those logs).
+ * kept once and reused by every run that used exactly those values (a job in
+ * jobboard points at it: its `params`; here, `usedBy` lists those jobs).
  *
  * The source (text or files), the hashes and the value count are made by the
  * backend's /api/register (tabs.jsx), never typed in the form: that is what
@@ -45,7 +45,7 @@ export default {
       { k: 'cuts', label: tr('pa_f_cuts'), type: 'longtext', mono: true, rows: 4, hint: tr('pa_f_cuts_hint') },
       { k: 'based_on', label: tr('pa_f_based_on'), type: 'ref', to: 'self' },
       { k: 'usedBy', label: tr('pa_f_used_by'), type: 'backlinks',
-        from: { svc: 'logbook', item: 'logs', field: 'params', label: 'title' } },
+        from: { svc: 'jobboard', item: 'jobs', field: 'params', label: 'title' } },
       { k: 'origin', label: tr('pa_f_origin'), type: 'select',
         options: [['auto', tr('pa_o_auto')], ['person', tr('pa_o_person')], ['llm', tr('pa_o_llm')]], tone: 'dim' },
       { k: 'tags', label: tr('pa_f_tags'), type: 'tags', col: { w: 140, min: 60, drop: 1200 }, tone: 'dim' },
