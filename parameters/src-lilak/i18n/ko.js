@@ -54,6 +54,4 @@ export default {
   pa_col_unit: "단위",
   pa_col_range: "범위",
   pa_col_line: "줄",
-  // What the service is, at the foot of its page when nothing else is said there.
-  pa_intro: "런과 태스크에 쓴 파라미터 묶음",
 }

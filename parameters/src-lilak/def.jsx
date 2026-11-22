@@ -18,7 +18,7 @@ export const FORMATS = [
 const short = (h) => String(h || '').slice(0, 8)
 
 export default {
-  name: 'parameters', title: tr('pa_title'), about: tr('pa_intro'), unit: tr('pa_unit'), key: 'pa',
+  name: 'parameters', title: tr('pa_title'), unit: tr('pa_unit'), key: 'pa',
   item: {
     key: 'sets', noun: tr('pa_noun'), allLabel: tr('pa_tab_sets'), tabId: 'sets',
     label: (r) => r.title || short(r.value_hash) || tr('pa_noun'),

@@ -54,6 +54,4 @@ export default {
   pa_col_unit: "unit",
   pa_col_range: "range",
   pa_col_line: "line",
-  // What the service is, at the foot of its page when nothing else is said there.
-  pa_intro: "The parameter sets runs and tasks used",
 }
