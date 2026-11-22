@@ -6,6 +6,7 @@ that happened — when, which run, what was attached — rather than the managed
 
 | folder | what |
 |---|---|
+| `logbook/` | a general-purpose log: date, time, run number, category, tags, files, the parameter sets a run used |
 | `parameters/` | parameter sets, kept once and reused: registered (and deduplicated by value hash) through `/api/register`, read as a table |
 | `parlib/` | the parsers (`parse`/`render` per format, value and text hashes) — plain Python, no rack in it (`pip install -e parlib`) |
 | `seed/` | each service's portal manifest |
