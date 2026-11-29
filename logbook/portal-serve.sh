@@ -18,6 +18,13 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # (whose racklist/ this service is drawn with). This service sits in lilak_log/.
 STACK=$(cd -P "$ROOT_DIR/../.." && pwd)
 PORT="${1:-${PORT:-8040}}"
+# A sandbox portal (its data root is not this stack's data/) builds into its own
+# folder and leaves dist/ alone: dist/ is what the live portal serves.
+DIST="$ROOT_DIR/dist"
+_stack="${STACK:-$(cd -P "$ROOT_DIR/.." && pwd)}"
+if [ -n "${PORTAL_DATA_ROOT:-}" ] && [ "$(cd -P "$PORTAL_DATA_ROOT" 2>/dev/null && pwd)" != "$(cd -P "$_stack/data" 2>/dev/null && pwd)" ]; then
+  DIST="$PORTAL_DATA_ROOT/_dist/$(basename "$ROOT_DIR")"
+fi
 
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
 export PATH
@@ -27,26 +34,27 @@ export PATH
 # several of these at once, and each waited on its own build).
 KIT="${LILAK_UI_PATH:-$STACK/lilak_ui}"
 stale() {
-  [ ! -f "$ROOT_DIR/dist/index.html" ] && return 0
+  [ ! -f "$DIST/index.html" ] && return 0
   [ -n "$(find "$ROOT_DIR/src-lilak" "$ROOT_DIR/index.html" "$ROOT_DIR/vite.config.js" "$ROOT_DIR/package.json" \
-    "$KIT/src" "$STACK/lilak_rack/racklist" -newer "$ROOT_DIR/dist/index.html" -print 2>/dev/null | head -n 1)" ]
+    "$KIT/src" "$STACK/lilak_rack/racklist" -newer "$DIST/index.html" -print 2>/dev/null | head -n 1)" ]
 }
 if command -v npm >/dev/null 2>&1 && stale; then
   LILAK_UI_PATH="${LILAK_UI_PATH:-$STACK/lilak_ui}" \
-    npm --prefix "$ROOT_DIR" run build \
+    npm --prefix "$ROOT_DIR" run build -- --outDir "$DIST" --emptyOutDir \
     || echo "[portal-serve] build failed; serving existing dist/" >&2
 else
   echo "[portal-serve] npm not on PATH; serving existing dist/" >&2
 fi
+[ -f "$DIST/index.html" ] || DIST="$ROOT_DIR/dist"   # no build of its own yet: serve the live one
 
 # The shared portal venv has fastapi/uvicorn + lilak_portal_auth.
 VENV_PY="${LOGBOOK_PYTHON:-$STACK/service_manager/.venv/bin/python}"
 if [ -x "$VENV_PY" ] && [ -f "$ROOT_DIR/backend/main.py" ]; then
   cd "$ROOT_DIR/backend"
   LOGBOOK_DATA_DIR="${PORTAL_PROJECT_DATA:-$ROOT_DIR/data}" \
-  LOGBOOK_DIST_DIR="$ROOT_DIR/dist" \
+  LOGBOOK_DIST_DIR="$DIST" \
     exec "$VENV_PY" -m uvicorn main:app --host 127.0.0.1 --port "$PORT"
 fi
 
 echo "[portal-serve] backend venv not found; falling back to static dist/" >&2
-exec python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$ROOT_DIR/dist"
+exec python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$DIST"
