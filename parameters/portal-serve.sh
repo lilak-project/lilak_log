@@ -5,9 +5,9 @@
 # changed since the last build (stale(), below), then runs the
 # FastAPI backend (backend/main.py: shared per-project storage + static dist),
 # so a portal "stop & start" picks up source changes without a manual build.
-# Both steps are NON-FATAL: a failed build serves the existing dist/, and a
-# missing venv/uvicorn falls back to the plain static server (no /api/data,
-# but a stale UI beats a dead service).
+# The build is NON-FATAL (a failed build serves the existing dist/), but a
+# missing python stops the start with a message in service.log — never a static
+# server that answers health with 200 and has no /api.
 #
 # Invoked by data/parameters/service.json as: sh portal-serve.sh {port}
 # The portal also injects PORTAL_PROJECT / PORTAL_PROJECT_DATA into the env.
@@ -48,7 +48,7 @@ fi
 [ -f "$DIST/index.html" ] || DIST="$ROOT_DIR/dist"   # no build of its own yet: serve the live one
 
 # The shared portal venv has fastapi/uvicorn + lilak_portal_auth.
-VENV_PY="${PARAMETERS_PYTHON:-$STACK/service_manager/.venv/bin/python}"
+VENV_PY="${PARAMETERS_PYTHON:-${PORTAL_PYTHON:-$STACK/service_manager/.venv/bin/python}}"   # PORTAL_PYTHON: the portal's own python (a native portal, atomx, runs its own venv)
 if [ -x "$VENV_PY" ] && [ -f "$ROOT_DIR/backend/main.py" ]; then
   cd "$ROOT_DIR/backend"
   PARAMETERS_DATA_DIR="${PORTAL_PROJECT_DATA:-$ROOT_DIR/data}" \
@@ -56,5 +56,5 @@ if [ -x "$VENV_PY" ] && [ -f "$ROOT_DIR/backend/main.py" ]; then
     exec "$VENV_PY" -m uvicorn main:app --host 127.0.0.1 --port "$PORT"
 fi
 
-echo "[portal-serve] backend venv not found; falling back to static dist/" >&2
-exec python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$DIST"
+echo "[portal-serve] no backend python at $VENV_PY (set PORTAL_PYTHON) or no backend/main.py; not starting" >&2
+exit 1
