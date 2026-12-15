@@ -96,4 +96,26 @@ st4 = state(doc, "r4", "L")
 pipeline._kill(st4["pid"])
 st = until(doc, "r4", "L", ("ok", "failed"), 100)
 assert st.get("adopted"), st
+# the column's ▶: the picked runs one after another, never two at once; a waiting one can be taken out
+(d / "w/q.sh").write_text("echo start $RUN >> q.txt; sleep 0.4; echo end $RUN >> q.txt\n")
+with doc.lock:
+    cur = doc.read(); cur["tasks"].append({"id": "Q", "name": "Q", "kind": "bash", "target": str(d / "w/q.sh")})
+    doc.write(cur, replaces=doc.read())
+assert p.queue(["r2", "r3", "r4", "nope"], "Q", "t") == {"queued": 3}
+assert p.queue(["r2"], "Q", "t") == {"queued": 0}           # waiting already
+until(doc, "r2", "Q", ("running",))
+assert state(doc, "r4", "Q")["state"] == "queued"
+assert p.stop("r4", "Q", "me") == {"stopped": True}
+assert "Q" not in (doc.read()["runs"][3].get("pipe") or {})   # it had none: none again
+until(doc, "r3", "Q", ("ok",), 60)
+time.sleep(0.6)
+assert (d / "w/q.txt").read_text().split("\n")[:4] == ["start 8", "end 8", "start 9", "end 9"], (d / "w/q.txt").read_text()
+assert "Q" not in (doc.read()["runs"][3].get("pipe") or {})
+# again: a run that ran keeps what it had while it waits, and gets it back if taken out
+p.queue(["r2", "r3"], "Q", "t")
+until(doc, "r2", "Q", ("running",))
+assert state(doc, "r3", "Q")["prev"]["state"] == "ok"
+p.stop("r3", "Q", "me")
+assert state(doc, "r3", "Q")["state"] == "ok"
+until(doc, "r2", "Q", ("ok",), 60)
 print("ok")

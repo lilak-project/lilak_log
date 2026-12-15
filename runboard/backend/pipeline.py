@@ -21,6 +21,7 @@ A run's state per task is kept on the run, `pipe: {task id: {state, at, end, exi
 state running | ok | failed. Only a manager starts a task (it runs on this host), and only in
 folders the portal approved for runboard (the account menu's Outside paths).
 """
+import collections
 import copy
 import glob
 import os
@@ -29,6 +30,7 @@ import shlex
 import signal
 import subprocess
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -149,6 +151,8 @@ class Pipeline:
     def __init__(self, doc, data: Path):
         self.doc, self.logs = doc, data / "pipeline"
         self._start = threading.Lock()            # one start at a time: "already running" holds
+        self._q = collections.deque()             # (run id, task id, who): the picked runs, one after another
+        self._draining = False
 
     def log(self, rid: str, tid: str) -> Path:
         safe = lambda s: re.sub(r"[^\w.-]", "_", s)  # noqa: E731
@@ -165,12 +169,16 @@ class Pipeline:
                 self.doc.write(new, who, replaces=cur)
             return out
 
-    def _set(self, rid: str, tid: str, st: dict) -> bool:
+    def _set(self, rid: str, tid: str, st: dict | None) -> bool:
+        """The run's state for a task; None takes it off (a run taken out of the queue that had none)."""
         def put(d):
             r = next((x for x in d.get("runs") or [] if isinstance(x, dict) and x.get("id") == rid), None)
             if r is None:
                 return False
-            r.setdefault("pipe", {})[tid] = st
+            if st is None:
+                (r.get("pipe") or {}).pop(tid, None)
+            else:
+                r.setdefault("pipe", {})[tid] = st
             r["updatedAt"] = _now()
             return True
         return self._change(put)
@@ -184,25 +192,34 @@ class Pipeline:
         return r, t
 
     # -- running --------------------------------------------------------------
-    def why_not(self, d: dict, r: dict, t: dict) -> str:
+    def why_not(self, d: dict, r: dict, t: dict, queued: bool = False) -> str:
         """'' when the task may run for this run now, else why not (the button's reason)."""
-        if (r.get("pipe") or {}).get(t["id"], {}).get("state") == "running":
+        st = (r.get("pipe") or {}).get(t["id"], {}).get("state")
+        if st == "running":
             return say("이미 돌고 있습니다.", "It is running already.")
+        if st == "queued" and not queued:
+            return say("차례를 기다리고 있습니다.", "It is waiting its turn.")
         after = next((x for x in d.get("tasks") or [] if x.get("name") == t.get("after") or x.get("id") == t.get("after")), None)
         if t.get("after") and (after is None or (r.get("pipe") or {}).get(after["id"], {}).get("state") != "ok"):
             return say(f"먼저 '{t.get('after')}'이(가) 끝나야 합니다.", f"'{t.get('after')}' has to finish first.")
         p = paths(t, str(r.get("run") or ""))
         if not p["file"].is_file():
             return say(f"작업 파일이 없습니다: {p['file']}", f"No such task file: {p['file']}")
-        if p["input"] and not (reach(p["input"].parent, WHY) and glob.glob(str(p["input"]))):
+        # Every folder asked at once, so the portal's Outside paths holds all of them to approve together.
+        want = dict.fromkeys([p["dir"], p["output"].parent if p["output"] else p["dir"], *([p["input"].parent] if p["input"] else [])])
+        no = [str(x) for x in want if not reach(x, WHY)]
+        if no:
+            return say(f"포털이 이 폴더를 아직 승인하지 않았습니다: {', '.join(no)} — 매니저가 계정 메뉴의 '바깥 경로'에서 승인합니다.",
+                       f"The portal has not approved these folders yet: {', '.join(no)} — a manager approves them under Outside paths.")
+        if p["input"] and not glob.glob(str(p["input"])):
             return say(f"입력이 아직 없습니다: {p['input']}", f"No input yet: {p['input']}")
         return ""
 
-    def start(self, rid: str, tid: str, who: str, chain: frozenset = frozenset()) -> dict:
+    def start(self, rid: str, tid: str, who: str, chain: frozenset = frozenset(), queued: bool = False) -> dict:
         with self._start:
             d = self.doc.read()
             r, t = self._find(d, rid, tid)
-            no = self.why_not(d, r, t)
+            no = self.why_not(d, r, t, queued)
             if no:
                 raise HTTPException(409, no)
             p = paths(t, str(r["run"]))
@@ -253,12 +270,59 @@ class Pipeline:
                              **({"stopped": by} if by else {}),
                              "state": "ok" if ok else "failed", "end": _now(), "exit": rc, "output": got})
 
+    def queue(self, rids: list, tid: str, who: str) -> dict:
+        """The picked runs, one after another: forty reco started at once would choke the host.
+        A run already waiting or running is left as it is; the state it had is kept (`prev`)."""
+        n = 0
+        with self._start:
+            d = self.doc.read()
+            for rid in dict.fromkeys(str(x) for x in rids):
+                try:
+                    r, _t = self._find(d, rid, tid)
+                except HTTPException:
+                    continue
+                st = (r.get("pipe") or {}).get(tid) or {}
+                if st.get("state") in ("running", "queued"):
+                    continue
+                self._q.append((rid, tid, who))
+                self._set(rid, tid, {"state": "queued", "at": _now(), "by": who, "prev": st or None})
+                n += 1
+            if n and not self._draining:
+                self._draining = True
+                threading.Thread(target=self._drain, daemon=True).start()
+        return {"queued": n}
+
+    def _drain(self) -> None:
+        while True:
+            with self._start:
+                if not self._q:
+                    self._draining = False
+                    return
+                rid, tid, who = self._q.popleft()
+            try:
+                self.start(rid, tid, who, queued=True)
+            except HTTPException as e:              # not ready after all: said on the run, the next one goes
+                self._set(rid, tid, {"state": "failed", "at": _now(), "end": _now(), "by": who, "why": str(e.detail)})
+                continue
+            while (rid, tid) in _procs:
+                time.sleep(1)
+
     def stop(self, rid: str, tid: str, who: str) -> dict:
-        """■: the task's process group is ended; its state then becomes failed, saying so."""
+        """■: the task's process group is ended; its state then becomes failed, saying so.
+        A run waiting its turn is taken out of the queue and has the state it had before."""
         with self._start:
             d = self.doc.read()
             r, _t = self._find(d, rid, tid)
             st = (r.get("pipe") or {}).get(tid) or {}
+            if st.get("state") == "queued":
+                try:
+                    self._q.remove((rid, tid, st.get("by") or who))
+                except ValueError:
+                    for x in list(self._q):
+                        if x[:2] == (rid, tid):
+                            self._q.remove(x)
+                self._set(rid, tid, st.get("prev") or None)
+                return {"stopped": True}
             if st.get("state") != "running":
                 raise HTTPException(409, say("돌고 있지 않습니다.", "It is not running."))
             proc = _procs.get((rid, tid))
@@ -314,7 +378,15 @@ class Pipeline:
         def put(d):
             n = 0
             for r in d.get("runs") or []:
-                for tid, st in ((r.get("pipe") or {}) if isinstance(r, dict) else {}).items():
+                pipe = (r.get("pipe") or {}) if isinstance(r, dict) else {}
+                for tid, st in list(pipe.items()):
+                    if st.get("state") == "queued":     # the queue went with the old process
+                        if st.get("prev"):
+                            pipe[tid] = st["prev"]
+                        else:
+                            del pipe[tid]
+                        n += 1
+                        continue
                     if st.get("state") != "running" or (r.get("id"), tid) in _procs:
                         continue
                     if st.get("pid") and _ours(st["pid"], st.get("mark") or ""):
@@ -328,7 +400,6 @@ class Pipeline:
             threading.Thread(target=self._adopt, args=(rid, tid, st, run), daemon=True).start()
 
     def _adopt(self, rid: str, tid: str, st: dict, run) -> None:
-        import time
         while _ours(st["pid"], st.get("mark") or ""):
             time.sleep(5)
         d = self.doc.read()

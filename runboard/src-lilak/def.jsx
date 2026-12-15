@@ -7,7 +7,7 @@
 import './strings.js'
 import { tr } from 'lilak-ui/i18n.jsx'
 import { portalUser } from 'racklist'
-import { PipeCell } from './pipe.jsx'
+import { PipeCell, PipeHead, PipeInfo, taskAt } from './pipe.jsx'
 
 const pad = (n) => String(n).padStart(2, '0')
 const today = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
@@ -20,6 +20,16 @@ const dur = (s) => (s === '' || s == null ? '' : s < 60 ? `${s}s` : s < 3600 ? `
   : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`)
 const bytes = (n) => (!n ? '' : n < 1e6 ? `${Math.round(n / 1e3)} kB` : n < 1e9 ? `${Math.round(n / 1e6)} MB`
   : `${(n / 1e9).toFixed(1)} GB`)
+// ponytail: a fixed number of task columns (racklist's columns are declared, not read from the document);
+// raise SLOTS if a pipeline grows past it.
+const SLOTS = 8
+const pipeCols = Array.from({ length: SLOTS }, (_, i) => ({
+  k: `pipe${i}`, label: `${tr('rb_task')} ${i + 1}`, edit: false, search: false,
+  get: (r, c) => r.pipe?.[taskAt(c?.doc, i)?.id]?.state || '',
+  cell: (r, c) => <PipeCell r={r} ctx={c} i={i} />,
+  col: { w: 170, min: 120, when: (_t, { doc }) => !!taskAt(doc, i), label: ({ doc }) => taskAt(doc, i)?.name || '',
+    head: (h) => <PipeHead i={i} h={h} /> },
+}))
 export const SOURCES = ['manual', 'ganil_daq', 'nptool_runner']
 
 export default {
@@ -49,9 +59,8 @@ export default {
       { k: 'source', label: tr('rb_f_source'), type: 'select', options: SOURCES.map((v) => [v, tr(`rb_src_${v}`)]),
         default: 'manual', col: { w: 90, min: 60, drop: 900 }, tone: 'dim' },
       { k: 'title', label: tr('rb_f_title'), type: 'text', width: 420, col: { w: 220, min: 100 } },
-      // The pipeline's tasks for this run (pipe.jsx); the state is the run's `pipe`, kept by the backend.
-      { k: 'pipeline', label: tr('rb_f_pipeline'), edit: false, col: { w: 220, min: 90 },
-        cell: (r, c) => <PipeCell r={r} ctx={c} /> },
+      // A column per pipeline task, in the order they run (pipe.jsx); the state is the run's `pipe`, kept by the backend.
+      ...pipeCols,
       { k: 'date', label: tr('rb_f_date'), type: 'date', col: { w: 96, min: 80 }, tone: 'dim' },
       { k: 'time', label: tr('rb_f_time'), type: 'time', col: { w: 60, min: 50, drop: 900 }, tone: 'dim' },
       // Filled by a source (POST /api/import/ganil_daq): when it stopped, how long, how much data.
@@ -66,6 +75,9 @@ export default {
         col: { w: 100, min: 60, drop: 1200 }, tone: 'dim', cell: (r) => String(r.author || '').split('@')[0] },
       { k: 'files', label: tr('rb_f_files'), type: 'uploads', col: { w: 44, min: 36 } },
       { k: 'body', label: tr('rb_f_body'), type: 'longtext', rows: 8 },
+      // Every task: what it runs on this run and how it went (the cells' info). Not stored: `pipe` is the backend's.
+      { k: 'pipeinfo', label: tr('rb_f_pipeline'), store: false, clone: false, search: false,
+        edit: ({ rec, ctx }) => <PipeInfo rec={rec} ctx={ctx} /> },
     ],
   },
   classes: [

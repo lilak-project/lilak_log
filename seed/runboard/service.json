@@ -19,7 +19,8 @@
   "capabilities": {
     "multi_project": true,
     "import_export": true,
-    "tags": "log"
+    "tags": "log",
+    "tidy": {"runs": ["run", "title"]}
   },
   "entry_project": "runs",
   "autostart": [

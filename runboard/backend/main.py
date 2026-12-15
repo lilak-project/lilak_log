@@ -203,6 +203,15 @@ def pipeline_run(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
     return PIPE.start(str(body.get("run") or ""), str(body.get("task") or ""), me.get("email") or me.get("username") or "")
 
 
+@app.post("/api/pipeline/queue")
+def pipeline_queue(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
+    """Task `task` for the run records `runs` (ids), one after another."""
+    runs = body.get("runs") or []
+    if not isinstance(runs, list):
+        raise HTTPException(400, "runs is a list of run ids")
+    return PIPE.queue(runs, str(body.get("task") or ""), me.get("email") or me.get("username") or "")
+
+
 @app.post("/api/pipeline/stop")
 def pipeline_stop(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
     """End a running task (its whole process group)."""
