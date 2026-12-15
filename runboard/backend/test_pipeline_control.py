@@ -118,4 +118,38 @@ assert state(doc, "r3", "Q")["prev"]["state"] == "ok"
 p.stop("r3", "Q", "me")
 assert state(doc, "r3", "Q")["state"] == "ok"
 until(doc, "r2", "Q", ("ok",), 60)
+# a queue goes on past a run that cannot start at all (not a refusal: an error, as a missing user
+# or a log folder that cannot be made would be), and is not left stuck
+real_start = p.start
+def start(rid, *a, **k):
+    if rid == "r1":
+        raise RuntimeError("no such user")
+    return real_start(rid, *a, **k)
+p.start = start
+assert p.queue(["r1", "r2"], "Q", "t") == {"queued": 2}
+assert "RuntimeError" in until(doc, "r1", "Q", ("failed",))["why"]
+until(doc, "r2", "Q", ("ok",), 60)
+p.start = real_start
+for _ in range(30):                       # the drain looks once a second whether its task ended
+    if not p._draining:
+        break
+    time.sleep(0.1)
+assert not p._draining
+# ■ on a state someone planted in a run (pid of another process, a mark its command line has): that process is not touched
+import subprocess
+other = subprocess.Popen(["sleep", "30"], start_new_session=True)
+with doc.lock:
+    cur = doc.read(); cur["runs"][1]["pipe"]["Q"] = {"state": "running", "pid": other.pid, "mark": "sleep"}
+    doc.write(cur, replaces=doc.read())
+assert p.stop("r2", "Q", "me") == {"stopped": False}
+time.sleep(0.2)
+assert other.poll() is None, "a planted pid was killed"
+other.kill()
+# a run with no number is not run (RUN would be 0); a log is never looked for above logs/
+with doc.lock:
+    cur = doc.read(); cur["runs"].append({"id": "rx", "run": "test"})
+    doc.write(cur, replaces=doc.read())
+d_ = doc.read()
+assert "번호" in p.why_not(d_, d_["runs"][-1], d_["tasks"][-1]) or "number" in p.why_not(d_, d_["runs"][-1], d_["tasks"][-1])
+assert p.logs in p.log("..", "..").parents and p.logs in p.log("../../x", "y").parents
 print("ok")

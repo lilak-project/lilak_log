@@ -34,6 +34,15 @@ refused(lambda: guard(user, {**cur, "settings": {"x": 1}}, cur), 403)
 refused(lambda: guard(user, {**cur, "runs": [{**cur["runs"][0], "pipe": {}}]}, cur), 403)
 refused(lambda: guard(user, {**cur, "runs": cur["runs"] + [{"id": "n", "pipe": {"t": {"state": "ok"}}}]}, cur), 403)
 guard(mgr, {**cur, "tasks": []}, cur)
+# …and a run sent twice under one id (a changed copy beside the original) is refused, for anyone
+twin = {**cur["runs"][0], "pipe": {"t": {"state": "running", "pid": 1, "mark": "/"}}}
+refused(lambda: guard(user, {**cur, "runs": [twin, cur["runs"][0]]}, cur), 400)
+refused(lambda: guard(mgr, {**cur, "runs": [twin, cur["runs"][0]]}, cur), 400)
+# …and so are the columns a person makes and their values on a run.
+guard(user, {**cur, "columns": [{"id": "c", "name": "quality", "type": "select", "options": "good, bad"}],
+             "runs": [{**cur["runs"][0], "x": {"c": "good"}}]}, cur)
+import main
+assert "columns" in main.DOC.keys
 
 # R1: a task's file never under the data root (uploads land there); R3: no .. or odd characters in input/output.
 refused(lambda: pipeline.paths({"target": str(root / "runboard/uploads/x.sh")}, "1"), 400)

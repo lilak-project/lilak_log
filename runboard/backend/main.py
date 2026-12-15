@@ -33,7 +33,7 @@ DATA = Path(os.environ.get("RUNBOARD_DATA_DIR", "./data"))
 PROJECT = os.environ.get("PORTAL_PROJECT", "")
 DIST = Path(os.environ.get("RUNBOARD_DIST_DIR", "./dist"))
 
-DOC = Document(DATA / "data.json", keys=("runs", "tasks", "settings"), keep_days=30)
+DOC = Document(DATA / "data.json", keys=("runs", "tasks", "columns", "settings"), keep_days=30)
 
 app = FastAPI(title="runboard")
 
@@ -41,6 +41,9 @@ app = FastAPI(title="runboard")
 def guard(me: dict, new: dict, cur: dict) -> None:
     """The tasks say what runs on this host, and a run's `pipe` what ran: only a manager
     changes them (and the settings). Anyone signed in writes the runs themselves."""
+    ids = [str(r.get("id")) for r in new.get("runs") or [] if isinstance(r, dict) and r.get("id") not in (None, "")]
+    if len(ids) != len(set(ids)):                # two runs under one id: which is kept is not what the guard saw
+        raise HTTPException(400, say("같은 id의 런이 둘 있습니다.", "Two runs share an id.", me.get("lang")))
     if is_manager(me):
         return
     pipes = lambda d: {str(r.get("id")): r.get("pipe") for r in d.get("runs") or [] if isinstance(r, dict)}  # noqa: E731

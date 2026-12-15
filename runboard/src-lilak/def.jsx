@@ -8,6 +8,7 @@ import './strings.js'
 import { tr } from 'lilak-ui/i18n.jsx'
 import { portalUser } from 'racklist'
 import { PipeCell, PipeHead, PipeInfo, taskAt } from './pipe.jsx'
+import { ColumnValues, TYPES, userCols, xType } from './cols.jsx'
 
 const pad = (n) => String(n).padStart(2, '0')
 const today = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
@@ -59,7 +60,11 @@ export default {
       { k: 'source', label: tr('rb_f_source'), type: 'select', options: SOURCES.map((v) => [v, tr(`rb_src_${v}`)]),
         default: 'manual', col: { w: 90, min: 60, drop: 900 }, tone: 'dim' },
       { k: 'title', label: tr('rb_f_title'), type: 'text', width: 420, col: { w: 220, min: 100 } },
-      // A column per pipeline task, in the order they run (pipe.jsx); the state is the run's `pipe`, kept by the backend.
+      // The values of the columns a person made, { column id: value } (cols.jsx); in the editor, under the note.
+      { k: 'x', label: tr('rb_f_cols'), type: xType, edit: (p) => <ColumnValues {...p} /> },
+      // The columns a person made (the 열 tab, cols.jsx), then a column per pipeline task in the order
+      // they run (pipe.jsx); the state is the run's `pipe`, kept by the backend.
+      ...userCols,
       ...pipeCols,
       { k: 'date', label: tr('rb_f_date'), type: 'date', col: { w: 96, min: 80 }, tone: 'dim' },
       { k: 'time', label: tr('rb_f_time'), type: 'time', col: { w: 60, min: 50, drop: 900 }, tone: 'dim' },
@@ -95,6 +100,15 @@ export default {
         { k: 'after', label: tr('rb_t_after'), type: 'text', width: 160, col: { w: 90, min: 50 }, tone: 'dim', hint: tr('rb_t_after_hint') },
         { k: 'auto', label: tr('rb_t_auto'), type: 'check', col: 52, hint: tr('rb_t_auto_hint') },
         { k: 'timeout', label: tr('rb_t_timeout'), type: 'number', hint: tr('rb_t_timeout_hint') },
+      ] },
+    // Columns a person makes for the runs: made, renamed, deleted here; filled in each run's editor.
+    { k: 'columns', label: tr('rb_tab_cols'), noun: tr('rb_col'), count: false, rowLabel: (c) => c.name || tr('rb_col'),
+      fields: [
+        { k: 'name', label: tr('rb_c_name'), type: 'text', required: true, width: 200, col: { w: 140, min: 60 }, tone: 'ink' },
+        { k: 'type', label: tr('rb_c_type'), type: 'select', default: 'text', required: true, col: { w: 90, min: 60 }, tone: 'dim',
+          options: TYPES.map((t) => [t, tr(`rb_ct_${t}`)]) },
+        { k: 'options', label: tr('rb_c_options'), type: 'text', width: 420, col: { w: 260, min: 80 }, tone: 'dim',
+          hint: tr('rb_c_options_hint') },
       ] },
   ],
   listing: { presets: [['기본', '{run} {date} {time} {title}', '⏎']] },

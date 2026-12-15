@@ -131,12 +131,28 @@ def found(out: Path | None) -> str:
 
 def _ours(pid: int, mark: str) -> bool:
     """Is `pid` still this task (not a pid used again since)? `mark` is its file's path, which
-    stays on the command line when the shell hands over to bash, python or root (exec)."""
+    stays on the command line when the shell hands over to bash, python or root (exec) — worked
+    out from the task, not read from the run (a run is anyone's to write). And it leads a session
+    of its own, as everything start() spawns does."""
+    try:
+        if os.getsid(pid) != pid:
+            return False
+    except (OSError, ValueError):
+        return False
     try:
         got = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return False
     return bool(mark) and mark in got
+
+
+def _mark(d: dict, tid: str, run) -> str:
+    """The file a task's process carries on its command line, from the task as it is now."""
+    t = next((x for x in d.get("tasks") or [] if x.get("id") == tid), None)
+    try:
+        return str(paths(t, str(run))["file"]) if t and run is not None else ""
+    except HTTPException:
+        return ""
 
 
 def _kill(pid: int) -> None:
@@ -155,7 +171,8 @@ class Pipeline:
         self._draining = False
 
     def log(self, rid: str, tid: str) -> Path:
-        safe = lambda s: re.sub(r"[^\w.-]", "_", s)  # noqa: E731
+        # no dots: ".." would climb out of logs/ and read any *.log in the data folder
+        safe = lambda s: re.sub(r"[^\w-]", "_", s)  # noqa: E731
         return self.logs / safe(rid) / (safe(tid) + ".log")
 
     # -- the document ---------------------------------------------------------
@@ -202,6 +219,8 @@ class Pipeline:
         after = next((x for x in d.get("tasks") or [] if x.get("name") == t.get("after") or x.get("id") == t.get("after")), None)
         if t.get("after") and (after is None or (r.get("pipe") or {}).get(after["id"], {}).get("state") != "ok"):
             return say(f"먼저 '{t.get('after')}'이(가) 끝나야 합니다.", f"'{t.get('after')}' has to finish first.")
+        if not re.search(r"\d", str(r.get("run") or "")):   # else RUN=0 and {run} = 0: another run's files
+            return say("런 번호가 없습니다.", "The run has no number.")
         p = paths(t, str(r.get("run") or ""))
         if not p["file"].is_file():
             return say(f"작업 파일이 없습니다: {p['file']}", f"No such task file: {p['file']}")
@@ -293,16 +312,28 @@ class Pipeline:
         return {"queued": n}
 
     def _drain(self) -> None:
+        try:
+            self._drain_q()
+        except Exception:                            # never left marked as draining: the next queue() starts one again
+            with self._start:
+                self._draining = False
+            raise
+
+    def _drain_q(self) -> None:
         while True:
             with self._start:
                 if not self._q:
-                    self._draining = False
+                    self._draining = False           # in the same lock queue() looks at it under
                     return
                 rid, tid, who = self._q.popleft()
             try:
                 self.start(rid, tid, who, queued=True)
-            except HTTPException as e:              # not ready after all: said on the run, the next one goes
-                self._set(rid, tid, {"state": "failed", "at": _now(), "end": _now(), "by": who, "why": str(e.detail)})
+            except Exception as e:                   # not ready after all, or could not start: said on the run, the next one goes
+                why = str(e.detail) if isinstance(e, HTTPException) else f"{type(e).__name__}: {e}"
+                try:
+                    self._set(rid, tid, {"state": "failed", "at": _now(), "end": _now(), "by": who, "why": why})
+                except Exception:
+                    pass
                 continue
             while (rid, tid) in _procs:
                 time.sleep(1)
@@ -327,7 +358,7 @@ class Pipeline:
                 raise HTTPException(409, say("돌고 있지 않습니다.", "It is not running."))
             proc = _procs.get((rid, tid))
             pid = proc.pid if proc else st.get("pid")
-            if not proc and not (pid and _ours(pid, st.get("mark") or "")):
+            if not proc and not (pid and _ours(pid, _mark(d, tid, r.get("run")))):
                 self._set(rid, tid, {**st, "state": "failed", "end": _now(), "lost": True})
                 return {"stopped": False}
             self._set(rid, tid, {**st, "stopping": who})
@@ -389,8 +420,9 @@ class Pipeline:
                         continue
                     if st.get("state") != "running" or (r.get("id"), tid) in _procs:
                         continue
-                    if st.get("pid") and _ours(st["pid"], st.get("mark") or ""):
-                        keep.append((r.get("id"), tid, dict(st), r.get("run")))
+                    mark = _mark(d, tid, r.get("run"))
+                    if st.get("pid") and _ours(st["pid"], mark):
+                        keep.append((r.get("id"), tid, {**st, "mark": mark}, r.get("run")))
                         continue
                     st.update(state="failed", end=_now(), lost=True)
                     n += 1
