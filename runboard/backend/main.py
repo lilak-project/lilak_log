@@ -25,7 +25,7 @@ from pathlib import Path
 
 from fastapi import Body, Depends, FastAPI, HTTPException
 
-from lilak_portal_auth import manager, signed_in
+from lilak_portal_auth import is_manager, manager, say, signed_in
 from pipeline import Pipeline
 from rackstore.store import Document, mount_spa, mount_uploads
 
@@ -36,7 +36,23 @@ DIST = Path(os.environ.get("RUNBOARD_DIST_DIR", "./dist"))
 DOC = Document(DATA / "data.json", keys=("runs", "tasks", "settings"), keep_days=30)
 
 app = FastAPI(title="runboard")
-DOC.mount(app, project=PROJECT)
+
+
+def guard(me: dict, new: dict, cur: dict) -> None:
+    """The tasks say what runs on this host, and a run's `pipe` what ran: only a manager
+    changes them (and the settings). Anyone signed in writes the runs themselves."""
+    if is_manager(me):
+        return
+    pipes = lambda d: {str(r.get("id")): r.get("pipe") for r in d.get("runs") or [] if isinstance(r, dict)}  # noqa: E731
+    new_p, cur_p = pipes(new), pipes(cur)
+    if (new.get("tasks") != cur.get("tasks") or new.get("settings") != cur.get("settings")
+            or any(new_p.get(k) != v for k, v in cur_p.items() if k in new_p)
+            or any(v for k, v in new_p.items() if k not in cur_p)):
+        raise HTTPException(403, say("파이프라인 작업과 실행 상태는 매니저만 바꿉니다.",
+                                     "Only a manager changes the pipeline's tasks and run states.", me.get("lang")))
+
+
+DOC.mount(app, project=PROJECT, guard=guard)
 mount_uploads(app, DATA / "uploads")   # the runs' files, beside the document
 
 PIPE = Pipeline(DOC, DATA)
@@ -185,6 +201,12 @@ def import_follow(body: dict = Body(...), _: dict = Depends(manager)) -> dict:
 def pipeline_run(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
     """Start task `task` for run record `run` (ids) — a manager's, it runs on this host."""
     return PIPE.start(str(body.get("run") or ""), str(body.get("task") or ""), me.get("email") or me.get("username") or "")
+
+
+@app.post("/api/pipeline/stop")
+def pipeline_stop(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
+    """End a running task (its whole process group)."""
+    return PIPE.stop(str(body.get("run") or ""), str(body.get("task") or ""), me.get("email") or me.get("username") or "")
 
 
 @app.post("/api/pipeline/scan")

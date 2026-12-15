@@ -82,6 +82,7 @@ export default {
           tone: 'dim', hint: tr('rb_t_output_hint') },
         { k: 'after', label: tr('rb_t_after'), type: 'text', width: 160, col: { w: 90, min: 50 }, tone: 'dim', hint: tr('rb_t_after_hint') },
         { k: 'auto', label: tr('rb_t_auto'), type: 'check', col: 52, hint: tr('rb_t_auto_hint') },
+        { k: 'timeout', label: tr('rb_t_timeout'), type: 'number', hint: tr('rb_t_timeout_hint') },
       ] },
   ],
   listing: { presets: [['기본', '{run} {date} {time} {title}', '⏎']] },

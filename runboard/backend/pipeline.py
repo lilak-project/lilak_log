@@ -10,7 +10,12 @@ in its file, input and output are that number.
     output  what it makes: there = done (a run made before runboard is found by scan);
             a .root opens in data_viewer
     after   the task that must have finished well first
-    auto    run by itself as soon as `after` finished well
+    auto    run by itself as soon as `after` finished well (once per chain: a ring of autos stops)
+    timeout minutes it may take; then it is stopped (empty: no limit)
+
+A task runs in its own process group, so ■ (stop), a timeout and a restart reach its children.
+The shell is a login shell because that is where ROOT's and LILAK's setup live on the hosts
+(thisroot.sh in .zprofile / .bash_profile); a portal started by launchd or systemd has none.
 
 A run's state per task is kept on the run, `pipe: {task id: {state, at, end, exit, output}}`,
 state running | ok | failed. Only a manager starts a task (it runs on this host), and only in
@@ -21,6 +26,7 @@ import glob
 import os
 import re
 import shlex
+import signal
 import subprocess
 import threading
 from datetime import datetime, timezone
@@ -28,11 +34,15 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from lilak_portal_auth import require_reach, say
+from lilak_portal_auth import reach, require_reach, say
 
 KINDS = ("lilak", "root", "python", "bash")
 LILAK_PATH = Path(os.environ.get("LILAK_PATH") or Path.home() / "Research" / "lilak").expanduser()
 SAFE = re.compile(r"[A-Za-z0-9_./+~-]+")         # a path that goes into a shell line and a C++ string
+GLOB = re.compile(r"[A-Za-z0-9_./+~*?\[\]-]+")    # an input or output: a path or a glob, never run
+# Never handed to a task: the portal's keys and anything that looks like a secret (lilak_flow's run_env).
+SECRET_RX = re.compile(r"^PORTAL_|KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
+DATA_ROOT = os.environ.get("PORTAL_DATA_ROOT") or ""
 SHELL = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash"
 WHY = "runboard pipeline: a task's file, input and output"
 _procs: dict = {}                                 # (run id, task id) -> Popen, while it runs
@@ -46,25 +56,51 @@ def fill(text: str, run: str) -> str:
     """`{run}` and `{run:04d}` in a task's paths, as the run's number."""
     if not text:
         return ""
-    n = int(re.sub(r"\D", "", run) or 0)
-    try:
-        return text.format(run=n)
-    except (KeyError, IndexError, ValueError):
+    n = number(run)
+    out = re.sub(r"\{run(?::0(\d)d)?\}", lambda m: f"{n:0{m.group(1) or 0}d}", text)
+    if "{" in out or "}" in out:
         raise HTTPException(400, say(f"경로의 {{}} 는 {{run}} 이나 {{run:04d}} 만 됩니다: {text}",
-                                     f"Only {{run}} or {{run:04d}} may stand in braces: {text}")) from None
+                                     f"Only {{run}} or {{run:04d}} may stand in braces: {text}"))
+    return out
+
+
+def number(run: str) -> int:
+    """A run's number: its digits (what RUN and {run} are)."""
+    return int(re.sub(r"\D", "", str(run))[:12] or 0)
+
+
+def run_env(run: str) -> dict:
+    """This process's environment without the secrets, and RUN."""
+    return {**{k: v for k, v in os.environ.items() if not SECRET_RX.search(k)}, "RUN": run}
+
+
+def _under(path, root: str) -> bool:
+    real, top = os.path.realpath(path), os.path.realpath(root)
+    return real == top or real.startswith(top.rstrip("/") + "/")
 
 
 def paths(task: dict, run: str) -> dict:
-    """The task's file, its folder, input and output for this run (absolute)."""
+    """The task's file, its folder, input and output for this run (absolute).
+    The file is never under the portal's data root: anyone who may enter a project can put a
+    file there (uploads), and the portal approves that root without asking."""
     f = fill(str(task.get("target") or "").strip(), run)
     if not f or not SAFE.fullmatch(f) or ".." in f.split("/"):
         raise HTTPException(400, say(f"작업 파일 경로가 올바르지 않습니다: {f!r}", f"Not a usable task file path: {f!r}"))
     p = Path(f).expanduser()
     if not p.is_absolute():
         p = LILAK_PATH / p
-    at = lambda s: (p.parent / s) if s else None  # noqa: E731
-    return {"file": p, "dir": p.parent, "input": at(fill(task.get("input") or "", run)),
-            "output": at(fill(task.get("output") or "", run))}
+    if DATA_ROOT and _under(p, DATA_ROOT):
+        raise HTTPException(400, say(f"작업 파일은 포털 데이터 폴더 밖에 둡니다: {p}",
+                                     f"A task's file lives outside the portal's data folder: {p}"))
+
+    def at(s):
+        s = fill(s or "", run)
+        if not s:
+            return None
+        if not GLOB.fullmatch(s) or ".." in s.split("/"):
+            raise HTTPException(400, say(f"입력·출력 경로가 올바르지 않습니다: {s!r}", f"Not a usable input or output path: {s!r}"))
+        return p.parent / s
+    return {"file": p, "dir": p.parent, "input": at(task.get("input")), "output": at(task.get("output"))}
 
 
 def line(task: dict, p: Path) -> str:
@@ -84,15 +120,35 @@ def line(task: dict, p: Path) -> str:
 def found(out: Path | None) -> str:
     """The output that is there (the newest a glob matches), '' when none. Its real path: a
     folder reached by a link (data_reco -> the DAQ disk) is approved for others by where it is."""
-    if not out:
+    if not out or not reach(out.parent, WHY):
         return ""
-    hits = sorted(glob.glob(str(out)), key=lambda x: os.path.getmtime(x))
-    return os.path.realpath(hits[-1]) if hits else ""
+    hits = [os.path.realpath(h) for h in glob.glob(str(out))]
+    hits = sorted((h for h in hits if reach(os.path.dirname(h), WHY)), key=os.path.getmtime)
+    return hits[-1] if hits else ""
+
+
+def _ours(pid: int, mark: str) -> bool:
+    """Is `pid` still this task (not a pid used again since)? `mark` is its file's path, which
+    stays on the command line when the shell hands over to bash, python or root (exec)."""
+    try:
+        got = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(mark) and mark in got
+
+
+def _kill(pid: int) -> None:
+    """The task's whole process group (it was started in a session of its own)."""
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 class Pipeline:
     def __init__(self, doc, data: Path):
         self.doc, self.logs = doc, data / "pipeline"
+        self._start = threading.Lock()            # one start at a time: "already running" holds
 
     def log(self, rid: str, tid: str) -> Path:
         safe = lambda s: re.sub(r"[^\w.-]", "_", s)  # noqa: E731
@@ -138,50 +194,91 @@ class Pipeline:
         p = paths(t, str(r.get("run") or ""))
         if not p["file"].is_file():
             return say(f"작업 파일이 없습니다: {p['file']}", f"No such task file: {p['file']}")
-        if p["input"] and not glob.glob(str(p["input"])):
+        if p["input"] and not (reach(p["input"].parent, WHY) and glob.glob(str(p["input"]))):
             return say(f"입력이 아직 없습니다: {p['input']}", f"No input yet: {p['input']}")
         return ""
 
-    def start(self, rid: str, tid: str, who: str) -> dict:
-        d = self.doc.read()
-        r, t = self._find(d, rid, tid)
-        no = self.why_not(d, r, t)
-        if no:
-            raise HTTPException(409, no)
-        p = paths(t, str(r["run"]))
-        for x in {p["dir"], p["output"].parent if p["output"] else p["dir"]}:
-            require_reach(x, WHY)
-        sh = f"cd {shlex.quote(str(p['dir']))} && {line(t, p['file'])}"
-        log = self.log(rid, tid)
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("w") as f:
-            f.write(f"$ RUN={r['run']} {sh}\n")
-        proc = subprocess.Popen([SHELL, "-lc", sh], stdout=log.open("a"), stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, env={**os.environ, "RUN": str(r["run"])})
-        _procs[(rid, tid)] = proc
-        st = {"state": "running", "at": _now(), "by": who, "pid": proc.pid}
-        self._set(rid, tid, st)
-        threading.Thread(target=self._wait, args=(rid, tid, proc, st, p["output"]), daemon=True).start()
+    def start(self, rid: str, tid: str, who: str, chain: frozenset = frozenset()) -> dict:
+        with self._start:
+            d = self.doc.read()
+            r, t = self._find(d, rid, tid)
+            no = self.why_not(d, r, t)
+            if no:
+                raise HTTPException(409, no)
+            p = paths(t, str(r["run"]))
+            for x in {p["dir"], p["output"].parent if p["output"] else p["dir"]}:
+                require_reach(x, WHY)
+            run = str(number(r["run"]))
+            sh = f"cd {shlex.quote(str(p['dir']))} && {line(t, p['file'])}"
+            log = self.log(rid, tid)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("w") as f:
+                f.write(f"$ RUN={run} {sh}\n")
+            proc = subprocess.Popen([SHELL, "-lc", sh], stdout=log.open("a"), stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, env=run_env(run), start_new_session=True)
+            _procs[(rid, tid)] = proc
+            st = {"state": "running", "at": _now(), "by": who, "pid": proc.pid, "mark": str(p["file"])}
+            self._set(rid, tid, st)
+        try:
+            limit = float(t.get("timeout") or 0) * 60 or None
+        except (TypeError, ValueError):
+            limit = None
+        threading.Thread(target=self._wait, args=(rid, tid, proc, st, p["output"], limit, chain | {tid}),
+                         daemon=True).start()
         return st
 
-    def _wait(self, rid: str, tid: str, proc, st: dict, out: Path | None) -> None:
-        rc = proc.wait()
+    def _wait(self, rid: str, tid: str, proc, st: dict, out: Path | None, limit, chain) -> None:
+        late = False
+        try:
+            rc = proc.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            late = True
+            _kill(proc.pid)
+            rc = proc.wait()
         _procs.pop((rid, tid), None)
-        got = found(out)
-        ok = rc == 0 and (got or not out)
-        self._set(rid, tid, {**{k: v for k, v in st.items() if k != "pid"}, "state": "ok" if ok else "failed",
-                             "end": _now(), "exit": rc, "output": got})
-        if ok:
-            self._next(rid, tid)
+        self._done(rid, tid, st, out, rc, **({"timeout": True} if late else {}))
+        if self._ok(rid, tid):
+            self._next(rid, tid, chain)
 
-    def _next(self, rid: str, tid: str) -> None:
-        """The tasks that wait on this one and run by themselves."""
+    def _ok(self, rid: str, tid: str) -> bool:
+        r = next((x for x in self.doc.read().get("runs") or [] if isinstance(x, dict) and x.get("id") == rid), {})
+        return ((r.get("pipe") or {}).get(tid) or {}).get("state") == "ok"
+
+    def _done(self, rid: str, tid: str, st: dict, out: Path | None, rc, **more) -> None:
+        got = found(out)
+        r = next((x for x in self.doc.read().get("runs") or [] if isinstance(x, dict) and x.get("id") == rid), {})
+        by = ((r.get("pipe") or {}).get(tid) or {}).get("stopping")
+        ok = rc == 0 and not more and not by and (got or not out)
+        self._set(rid, tid, {**{k: v for k, v in st.items() if k not in ("pid", "mark")}, **more,
+                             **({"stopped": by} if by else {}),
+                             "state": "ok" if ok else "failed", "end": _now(), "exit": rc, "output": got})
+
+    def stop(self, rid: str, tid: str, who: str) -> dict:
+        """■: the task's process group is ended; its state then becomes failed, saying so."""
+        with self._start:
+            d = self.doc.read()
+            r, _t = self._find(d, rid, tid)
+            st = (r.get("pipe") or {}).get(tid) or {}
+            if st.get("state") != "running":
+                raise HTTPException(409, say("돌고 있지 않습니다.", "It is not running."))
+            proc = _procs.get((rid, tid))
+            pid = proc.pid if proc else st.get("pid")
+            if not proc and not (pid and _ours(pid, st.get("mark") or "")):
+                self._set(rid, tid, {**st, "state": "failed", "end": _now(), "lost": True})
+                return {"stopped": False}
+            self._set(rid, tid, {**st, "stopping": who})
+            _kill(pid)
+        return {"stopped": True}
+
+    def _next(self, rid: str, tid: str, chain: frozenset = frozenset()) -> None:
+        """The tasks that wait on this one and run by themselves — each once in a chain,
+        so two autos that wait on each other do not go round for ever."""
         d = self.doc.read()
         t = next((x for x in d.get("tasks") or [] if x.get("id") == tid), {})
         for n in d.get("tasks") or []:
-            if n.get("auto") and n.get("after") in (t.get("name"), tid):
+            if n.get("auto") and n.get("after") in (t.get("name"), tid) and n.get("id") not in chain:
                 try:
-                    self.start(rid, n["id"], "runboard")
+                    self.start(rid, n["id"], "runboard", chain)
                 except HTTPException:
                     pass                          # not ready (no input yet): its button says why
 
@@ -210,13 +307,36 @@ class Pipeline:
         return self._change(put) or 0
 
     def lost(self) -> None:
-        """At start: a task this process did not start is not running any more."""
+        """At start: a task left running by the runboard before this one. Still going (its
+        shell is there, a session of its own outlives us): watched until it ends, then judged
+        by its output. Gone: failed, `lost`."""
+        keep = []
         def put(d):
             n = 0
             for r in d.get("runs") or []:
                 for tid, st in ((r.get("pipe") or {}) if isinstance(r, dict) else {}).items():
-                    if st.get("state") == "running" and (r.get("id"), tid) not in _procs:
-                        st.update(state="failed", end=_now(), lost=True)
-                        n += 1
+                    if st.get("state") != "running" or (r.get("id"), tid) in _procs:
+                        continue
+                    if st.get("pid") and _ours(st["pid"], st.get("mark") or ""):
+                        keep.append((r.get("id"), tid, dict(st), r.get("run")))
+                        continue
+                    st.update(state="failed", end=_now(), lost=True)
+                    n += 1
             return n
         self._change(put)
+        for rid, tid, st, run in keep:
+            threading.Thread(target=self._adopt, args=(rid, tid, st, run), daemon=True).start()
+
+    def _adopt(self, rid: str, tid: str, st: dict, run) -> None:
+        import time
+        while _ours(st["pid"], st.get("mark") or ""):
+            time.sleep(5)
+        d = self.doc.read()
+        t = next((x for x in d.get("tasks") or [] if x.get("id") == tid), None)
+        try:
+            out = paths(t, str(run))["output"] if t else None
+        except HTTPException:
+            out = None
+        got = found(out)
+        self._set(rid, tid, {**{k: v for k, v in st.items() if k not in ("pid", "mark")},
+                             "state": "ok" if got else "failed", "end": _now(), "output": got, "adopted": True})

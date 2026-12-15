@@ -50,6 +50,11 @@ export function PipeCell({ r, ctx }) {
     try { await call('pipeline/run', { run: r.id, task: t.id }); ctx.reload?.() }
     catch (err) { ctx.say?.(`${t.name}: ${err.message}`) }
   }
+  const halt = (t) => async (e) => {
+    stop(e)
+    try { await call('pipeline/stop', { run: r.id, task: t.id }); ctx.reload?.() }
+    catch (err) { ctx.say?.(`${t.name}: ${err.message}`) }
+  }
   const log = (t) => (e) => {
     stop(e)
     ctx.openTab?.({ id: `log:${r.id}:${t.id}`, kind: 'view', view: 'log', label: `${r.run} · ${t.name}`, run: r.id, task: t.id })
@@ -58,7 +63,11 @@ export function PipeCell({ r, ctx }) {
     <span className="rb-pipe">
       {tasks.map((t) => {
         const st = r.pipe?.[t.id] || {}
-        if (st.state === 'running') return <button key={t.id} type="button" className="rb-chip run" onClick={log(t)}>… {t.name}</button>
+        if (st.state === 'running') return (
+          <span key={t.id} className="rb-chip run">
+            <button type="button" onClick={log(t)} title={tr('rb_pipe_log')}>… {t.name}</button>
+            {isManager() && !st.stopping && <button type="button" title={tr('rb_pipe_stop')} onClick={halt(t)}>■</button>}
+          </span>)
         if (st.state === 'ok') return (
           <span key={t.id} className="rb-chip ok">
             <button type="button" onClick={st.found ? stop : log(t)} title={st.output || ''}>✓ {t.name}</button>
@@ -66,7 +75,7 @@ export function PipeCell({ r, ctx }) {
           </span>)
         if (st.state === 'failed') return (
           <span key={t.id} className="rb-chip bad">
-            <button type="button" onClick={log(t)} title={tr('rb_pipe_log')}>✗ {t.name}</button>
+            <button type="button" onClick={log(t)} title={failWhy(st)}>✗ {t.name}</button>
             {isManager() && <button type="button" title={tr('rb_pipe_again')} onClick={run(t)}>↻</button>}
           </span>)
         const why = waiting(r, t, tasks) || (isManager() ? '' : tr('rb_pipe_manager'))
@@ -75,6 +84,10 @@ export function PipeCell({ r, ctx }) {
     </span>
   )
 }
+
+// Why a ✗: stopped by someone, over its time, lost in a restart, or its exit / missing output.
+const failWhy = (st) => [st.stopped ? tr('rb_pipe_stopped', st.stopped) : st.timeout ? tr('rb_pipe_timeout')
+  : st.lost ? tr('rb_pipe_lost') : '', tr('rb_pipe_log')].filter(Boolean).join(' · ')
 
 /** A task's output, as the run wrote it (a view tab). */
 export function LogView({ tab }) {

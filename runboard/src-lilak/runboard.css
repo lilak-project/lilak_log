@@ -11,6 +11,6 @@ button.rb-chip { border: 1px solid var(--rk-edge); padding: 0 5px; background: v
 button.rb-chip:disabled { color: var(--rk-mute); cursor: default; border-style: dashed; }
 .rb-chip.ok > button { color: #15803d; }
 .rb-chip.bad > button { color: #b91c1c; }
-.rb-chip.run { color: #b45309; }
+.rb-chip.run, .rb-chip.run > button { color: #b45309; }
 .rb-log { margin: 0; padding: 8px 10px; font: var(--fs-sm, 12px)/1.45 var(--font-mono); white-space: pre-wrap;
   overflow: auto; height: 100%; box-sizing: border-box; color: var(--rk-ink); background: var(--rk-panel); }
