@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Portal entry point for the logbook managed service.
+# Portal entry point for the runboard managed service.
 #
 # Rebuilds the Vite app (src-lilak/ -> dist/) on a start when its sources
 # changed since the last build (stale(), below), then runs the
@@ -9,7 +9,7 @@
 # missing python stops the start with a message in service.log — never a static
 # server that answers health with 200 and has no /api.
 #
-# Invoked by data/logbook/service.json as: sh portal-serve.sh {port}
+# Invoked by data/runboard/service.json as: sh portal-serve.sh {port}
 # The portal also injects PORTAL_PROJECT / PORTAL_PROJECT_DATA into the env.
 set -u
 
@@ -48,11 +48,11 @@ fi
 [ -f "$DIST/index.html" ] || DIST="$ROOT_DIR/dist"   # no build of its own yet: serve the live one
 
 # The shared portal venv has fastapi/uvicorn + lilak_portal_auth.
-VENV_PY="${LOGBOOK_PYTHON:-${PORTAL_PYTHON:-$STACK/service_manager/.venv/bin/python}}"   # PORTAL_PYTHON: the portal's own python (a native portal, atomx, runs its own venv)
+VENV_PY="${RUNBOARD_PYTHON:-${PORTAL_PYTHON:-$STACK/service_manager/.venv/bin/python}}"   # PORTAL_PYTHON: the portal's own python (a native portal, atomx, runs its own venv)
 if [ -x "$VENV_PY" ] && [ -f "$ROOT_DIR/backend/main.py" ]; then
   cd "$ROOT_DIR/backend"
-  LOGBOOK_DATA_DIR="${PORTAL_PROJECT_DATA:-$ROOT_DIR/data}" \
-  LOGBOOK_DIST_DIR="$DIST" \
+  RUNBOARD_DATA_DIR="${PORTAL_PROJECT_DATA:-$ROOT_DIR/data}" \
+  RUNBOARD_DIST_DIR="$DIST" \
     exec "$VENV_PY" -m uvicorn main:app --host 127.0.0.1 --port "$PORT"
 fi
 
