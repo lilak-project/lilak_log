@@ -7,8 +7,9 @@
 import './strings.js'
 import { tr } from 'lilak-ui/i18n.jsx'
 import { portalUser } from 'racklist'
-import { PipeCell, PipeHead, PipeInfo, taskAt } from './pipe.jsx'
+import { PipeCell, PipeHead, PipeInfo, PipeLogs, taskAt } from './pipe.jsx'
 import { ColumnValues, TYPES, userCols, xType } from './cols.jsx'
+import { first, fromOptions, onTab, sourcesType, srcAt, srcKey, srcList, srcOptions } from './src.jsx'
 
 const pad = (n) => String(n).padStart(2, '0')
 const today = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
@@ -28,19 +29,36 @@ const pipeCols = Array.from({ length: SLOTS }, (_, i) => ({
   k: `pipe${i}`, label: `${tr('rb_task')} ${i + 1}`, edit: false, search: false,
   get: (r, c) => r.pipe?.[taskAt(c?.doc, i)?.id]?.state || '',
   cell: (r, c) => <PipeCell r={r} ctx={c} i={i} />,
-  col: { w: 170, min: 120, when: (_t, { doc }) => !!taskAt(doc, i), label: ({ doc }) => taskAt(doc, i)?.name || '',
+  // On a source's tab, the tasks for that source (and those for every one).
+  col: { w: 170, min: 60, when: (tab, { doc }) => { const t = taskAt(doc, i); return !!t && onTab(t, srcOf(tab, doc)) }, label: ({ doc }) => taskAt(doc, i)?.name || '', id: ({ doc }) => taskAt(doc, i)?.id,
     head: (h) => <PipeHead i={i} h={h} /> },
 }))
-export const SOURCES = ['manual', 'ganil_daq', 'nptool_runner']
+/** The runs in a tab per source, and the ones of none of them in a last tab, there only while there are
+ *  such runs (none is ever out of sight). No source: undefined, one tab with every run. */
+export function sourceTabs(doc) {
+  const list = srcList(doc)
+  if (!list.length) return undefined
+  const keys = new Set(list.map(srcKey))
+  const rest = doc ? (doc.runs || []).some((r) => !keys.has(srcAt(r))) : first.rest
+  return [
+    ...list.map((s) => ({ src: srcKey(s), label: s.name, seed: { source: srcKey(s) }, keep: (r) => srcAt(r) === srcKey(s) })),
+    ...(rest ? [{ src: '', label: tr('rb_src_rest'), seed: { source: 'manual' }, keep: (r) => !keys.has(srcAt(r)) }] : []),
+  ].map((t, i) => ({ ...t, id: i ? `runs:${t.src || 'rest'}` : 'runs' }))
+}
+const srcOf = (tab, doc) => sourceTabs(doc)?.find((t) => t.id === tab?.id)?.src
+const COLOURED = { color: '#2563eb', fields: null }   // fields: filled in below, from the declared columns
 
-export default {
+const def = {
   name: 'runboard', title: tr('rb_title'), unit: tr('rb_unit'), key: 'rb',
   item: {
-    key: 'runs', noun: tr('rb_noun'), allLabel: tr('rb_tab_runs'), tabId: 'runs',
+    key: 'runs', noun: tr('rb_noun'), allLabel: tr('rb_tab_runs'), tabId: 'runs', tabs: sourceTabs,
     label: (r) => (r.run ? `${tr('rb_noun')} ${r.run}` : tr('rb_noun')),
     order: { k: 'run', dir: -1 },
     tie: () => (a, b) => stamp(b).localeCompare(stamp(a)),
     findHint: tr('rb_find_hint'),
+    // In the editor, the fields that are columns of the table wear a colour: the person's own
+    // columns (x) and the task columns (their account, with their buttons) as well.
+    applies: () => COLOURED,
     check: (r) => (String(r.run || '').trim() ? '' : tr('rb_need_run')),
     // A run written by hand is stamped when first saved, unless filled in.
     fill: (r) => {
@@ -57,14 +75,14 @@ export default {
     fields: [
       { k: 'run', label: tr('rb_f_run'), type: 'text', required: true, mono: true, width: 120,
         col: { w: 64, min: 44 }, sort: runNo, tone: 'ink' },
-      { k: 'source', label: tr('rb_f_source'), type: 'select', options: SOURCES.map((v) => [v, tr(`rb_src_${v}`)]),
-        default: 'manual', col: { w: 90, min: 60, drop: 900 }, tone: 'dim' },
+      { k: 'source', label: tr('rb_f_source'), type: 'select', options: srcOptions,
+        default: 'manual', col: { w: 90, min: 60, drop: 900, when: (tab, { doc }) => !srcOf(tab, doc) }, tone: 'dim' },
       { k: 'title', label: tr('rb_f_title'), type: 'text', width: 420, col: { w: 220, min: 100 } },
       // The values of the columns a person made, { column id: value } (cols.jsx); in the editor, under the note.
       { k: 'x', label: tr('rb_f_cols'), type: xType, edit: (p) => <ColumnValues {...p} /> },
       // The columns a person made (the 열 tab, cols.jsx), then a column per pipeline task in the order
       // they run (pipe.jsx); the state is the run's `pipe`, kept by the backend.
-      ...userCols,
+      ...userCols((c, tab, doc) => onTab(c, srcOf(tab, doc))),
       ...pipeCols,
       { k: 'date', label: tr('rb_f_date'), type: 'date', col: { w: 96, min: 80 }, tone: 'dim' },
       { k: 'time', label: tr('rb_f_time'), type: 'time', col: { w: 60, min: 50, drop: 900 }, tone: 'dim' },
@@ -74,42 +92,63 @@ export default {
         cell: (r) => dur(r.length), hint: tr('rb_f_length_hint') },
       { k: 'size', label: tr('rb_f_size'), type: 'number', col: { w: 64, min: 50, drop: 1000 }, tone: 'dim',
         cell: (r) => bytes(r.size), hint: tr('rb_f_size_hint') },
-      { k: 'datafiles', label: tr('rb_f_datafiles'), type: 'longtext', rows: 6, edit: false, mono: true },
+      // The DAQ's to write: shown in the editor, not typed into.
+      { k: 'datafiles', label: tr('rb_f_datafiles'), type: 'longtext', rows: 6, mono: true,
+        edit: ({ value }) => <pre className="rb-ro">{value || '—'}</pre> },
       { k: 'tags', label: tr('rb_f_tags'), type: 'tags', col: { w: 150, min: 60, drop: 1100 }, tone: 'dim' },
-      { k: 'author', label: tr('rb_f_author'), type: 'text', edit: false,
+      { k: 'author', label: tr('rb_f_author'), type: 'text', edit: ({ value }) => <span className="rb-ro">{value || '—'}</span>,
         col: { w: 100, min: 60, drop: 1200 }, tone: 'dim', cell: (r) => String(r.author || '').split('@')[0] },
       { k: 'files', label: tr('rb_f_files'), type: 'uploads', col: { w: 44, min: 36 } },
       { k: 'body', label: tr('rb_f_body'), type: 'longtext', rows: 8 },
       // Every task: what it runs on this run and how it went (the cells' info). Not stored: `pipe` is the backend's.
       { k: 'pipeinfo', label: tr('rb_f_pipeline'), store: false, clone: false, search: false,
         edit: ({ rec, ctx }) => <PipeInfo rec={rec} ctx={ctx} /> },
+      // Each task's output for this run (pipeline/log), below its account. Not stored either.
+      { k: 'pipelog', label: tr('rb_f_logs'), store: false, clone: false, search: false,
+        edit: ({ rec, ctx }) => <PipeLogs rec={rec} ctx={ctx} /> },
     ],
   },
   classes: [
     // What is done to each run, in this order; edited here, run from the runs' rows (backend/pipeline.py).
-    { k: 'tasks', label: tr('rb_tab_pipeline'), noun: tr('rb_task'), count: false, rowLabel: (t) => t.name || tr('rb_task'),
+    { k: 'tasks', label: tr('rb_tab_pipeline'), noun: tr('rb_task'), unit: tr('rb_unit_tasks'), count: false, pick: true, rowLabel: (t) => t.name || tr('rb_task'),
+      // A copy does not run by itself until it is looked at.
+      clone: (t) => ({ ...t, name: `${t.name}_copy`, auto: false }),
       fields: [
         { k: 'name', label: tr('rb_t_name'), type: 'text', required: true, width: 160, col: { w: 110, min: 60 }, tone: 'ink' },
+        { k: 'source', label: tr('rb_f_source'), type: sourcesType, default: '', bulk: true, col: { w: 130, min: 50 }, tone: 'dim', hint: tr('rb_t_source_hint') },
         { k: 'kind', label: tr('rb_t_kind'), type: 'select', default: 'lilak', col: { w: 70, min: 50 }, tone: 'dim',
-          options: [['lilak', 'LILAK'], ['root', 'ROOT'], ['python', 'python'], ['bash', 'bash']] },
+          options: [['lilak', 'LILAK'], ['root', 'ROOT'], ['python', 'python'], ['bash', 'bash'], ['scope', tr('rb_t_scope')]], hint: tr('rb_t_kind_hint') },
         { k: 'target', label: tr('rb_t_target'), type: 'text', mono: true, width: 560, col: { w: 320, min: 120 },
           hint: tr('rb_t_target_hint') },
         { k: 'input', label: tr('rb_t_input'), type: 'text', mono: true, width: 560, hint: tr('rb_t_input_hint') },
         { k: 'output', label: tr('rb_t_output'), type: 'text', mono: true, width: 560, col: { w: 220, min: 80, drop: 1000 },
           tone: 'dim', hint: tr('rb_t_output_hint') },
-        { k: 'after', label: tr('rb_t_after'), type: 'text', width: 160, col: { w: 90, min: 50 }, tone: 'dim', hint: tr('rb_t_after_hint') },
+        { k: 'after', label: tr('rb_t_after'), type: 'text', bulk: true, width: 160, col: { w: 90, min: 50 }, tone: 'dim', hint: tr('rb_t_after_hint') },
         { k: 'auto', label: tr('rb_t_auto'), type: 'check', col: 52, hint: tr('rb_t_auto_hint') },
         { k: 'timeout', label: tr('rb_t_timeout'), type: 'number', hint: tr('rb_t_timeout_hint') },
       ] },
+    // Where the runs come from: a tab of runs each, made, renamed and taken off here (a manager's).
+    // Taking one off leaves its runs, in the last tab.
+    { k: 'sources', label: tr('rb_tab_sources'), noun: tr('rb_f_source'), count: false, rowLabel: (s) => s.name || tr('rb_f_source'),
+      fields: [
+        { k: 'name', label: tr('rb_c_name'), type: 'text', required: true, width: 200, col: { w: 160, min: 60 }, tone: 'ink' },
+        { k: 'from', label: tr('rb_s_from'), type: 'select', required: true, default: '', options: fromOptions, col: { w: 140, min: 60 }, tone: 'dim',
+          hint: tr('rb_s_from_hint') },
+      ] },
     // Columns a person makes for the runs: made, renamed, deleted here; filled in each run's editor.
-    { k: 'columns', label: tr('rb_tab_cols'), noun: tr('rb_col'), count: false, rowLabel: (c) => c.name || tr('rb_col'),
+    { k: 'columns', label: tr('rb_tab_cols'), noun: tr('rb_col'), unit: tr('rb_unit_cols'), count: false, pick: true, rowLabel: (c) => c.name || tr('rb_col'),
       fields: [
         { k: 'name', label: tr('rb_c_name'), type: 'text', required: true, width: 200, col: { w: 140, min: 60 }, tone: 'ink' },
-        { k: 'type', label: tr('rb_c_type'), type: 'select', default: 'text', required: true, col: { w: 90, min: 60 }, tone: 'dim',
+        { k: 'source', label: tr('rb_f_source'), type: sourcesType, default: '', bulk: true, col: { w: 130, min: 50 }, tone: 'dim', hint: tr('rb_c_source_hint') },
+        { k: 'type', label: tr('rb_c_type'), type: 'select', default: 'text', required: true, bulk: true, col: { w: 90, min: 60 }, tone: 'dim',
           options: TYPES.map((t) => [t, tr(`rb_ct_${t}`)]) },
-        { k: 'options', label: tr('rb_c_options'), type: 'text', width: 420, col: { w: 260, min: 80 }, tone: 'dim',
+        { k: 'options', label: tr('rb_c_options'), type: 'text', bulk: true, width: 420, col: { w: 260, min: 80 }, tone: 'dim',
           hint: tr('rb_c_options_hint') },
       ] },
   ],
   listing: { presets: [['기본', '{run} {date} {time} {title}', '⏎']] },
 }
+
+// The fields that have a column (declared with `col`), and the two that stand for the columns made at run time.
+COLOURED.fields = [...def.item.fields.filter((f) => f.col).map((f) => f.k), 'x', 'pipeinfo']
+export default def

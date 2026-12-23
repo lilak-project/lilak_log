@@ -26,33 +26,37 @@ from pathlib import Path
 from fastapi import Body, Depends, FastAPI, HTTPException
 
 from lilak_portal_auth import is_manager, manager, say, signed_in
-from pipeline import Pipeline
+from pipeline import Pipeline, fits, raw
 from rackstore.store import Document, mount_spa, mount_uploads
 
 DATA = Path(os.environ.get("RUNBOARD_DATA_DIR", "./data"))
 PROJECT = os.environ.get("PORTAL_PROJECT", "")
 DIST = Path(os.environ.get("RUNBOARD_DIST_DIR", "./dist"))
 
-DOC = Document(DATA / "data.json", keys=("runs", "tasks", "columns", "settings"), keep_days=30)
+DOC = Document(DATA / "data.json", keys=("runs", "tasks", "columns", "sources", "settings"), keep_days=30)
 
 app = FastAPI(title="runboard")
 
 
 def guard(me: dict, new: dict, cur: dict) -> None:
     """The tasks say what runs on this host, and a run's `pipe` what ran: only a manager
-    changes them (and the settings). Anyone signed in writes the runs themselves."""
+    changes them (and the sources and settings). Anyone signed in writes the runs themselves."""
     ids = [str(r.get("id")) for r in new.get("runs") or [] if isinstance(r, dict) and r.get("id") not in (None, "")]
     if len(ids) != len(set(ids)):                # two runs under one id: which is kept is not what the guard saw
         raise HTTPException(400, say("같은 id의 런이 둘 있습니다.", "Two runs share an id.", me.get("lang")))
+    froms = [s.get("from") for s in new.get("sources") or [] if isinstance(s, dict) and s.get("from")]
+    if len(froms) != len(set(froms)):            # one tab would show the other's runs
+        raise HTTPException(400, say("같은 곳에서 오는 소스가 이미 있습니다.", "There is a source from there already.", me.get("lang")))
     if is_manager(me):
         return
     pipes = lambda d: {str(r.get("id")): r.get("pipe") for r in d.get("runs") or [] if isinstance(r, dict)}  # noqa: E731
     new_p, cur_p = pipes(new), pipes(cur)
     if (new.get("tasks") != cur.get("tasks") or new.get("settings") != cur.get("settings")
+            or (new.get("sources") or []) != (cur.get("sources") or [])
             or any(new_p.get(k) != v for k, v in cur_p.items() if k in new_p)
             or any(v for k, v in new_p.items() if k not in cur_p)):
-        raise HTTPException(403, say("파이프라인 작업과 실행 상태는 매니저만 바꿉니다.",
-                                     "Only a manager changes the pipeline's tasks and run states.", me.get("lang")))
+        raise HTTPException(403, say("소스와 파이프라인 작업, 실행 상태는 매니저만 바꿉니다.",
+                                     "Only a manager changes the sources, the pipeline's tasks and run states.", me.get("lang")))
 
 
 DOC.mount(app, project=PROJECT, guard=guard)
@@ -71,21 +75,53 @@ DAQ_FIELDS = ("stop", "length", "size", "datafiles", "daq")
 ROOT = Path(os.environ.get("PORTAL_DATA_ROOT", "") or "/nonexistent")
 
 
-def _in_set() -> bool:
-    """Is the DAQ in this project's share set (the portal's share_sets.json, which every
-    page of it is told too)? A runboard reads only the DAQ its set holds."""
+def _set() -> dict:
+    """{service: project} of this project's share set (the portal's share_sets.json)."""
     try:
         sets = json.loads((ROOT / "_portal" / "share_sets.json").read_text(encoding="utf-8")).get("sets") or []
     except (OSError, ValueError):
-        return False
-    return any((s.get("members") or {}).get("runboard") == PROJECT and DAQ in (s.get("members") or {}) for s in sets)
+        return {}
+    return next((m for s in sets if (m := s.get("members") or {}).get("runboard") == PROJECT), {})
+
+
+# The services runs are read from: source key -> (service, the name its tab gets).
+FROM = {"ganil_daq": (DAQ, "GANIL DAQ"), "nptool_runner": ("nptool_runner", "nptool")}
+SEEDED = DATA / "sources.seeded"        # the board's sources are a person's to edit from here on
+
+
+def _sources() -> list:
+    """The board's sources (doc["sources"], newest first), written from the share set the first time:
+    afterwards what a person took off stays off."""
+    with DOC.lock:
+        cur = DOC.read()
+        have = cur.get("sources") or []
+        if SEEDED.exists():
+            return have
+        got, at = {s.get("from") for s in have}, datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        add = [{"id": str(uuid.uuid4()), "createdAt": at, "updatedAt": at, "name": name, "from": k}
+               for k, (svc, name) in FROM.items() if svc in _set() and k not in got]
+        if add:
+            new = copy.deepcopy(cur)
+            have = new["sources"] = add[::-1] + have
+            DOC.write(new, "", replaces=cur)
+            SEEDED.touch()
+        return have
+
+
+def _reads(key: str) -> bool:
+    """May this board read runs from that service? In its project's share set, and not taken off its sources."""
+    return FROM[key][0] in _set() and any(s.get("from") == key for s in _sources())
+
+
+def _in_set() -> bool:
+    return _reads("ganil_daq")
 
 
 def _daq_runs(limit: int = 5000) -> dict:
     """The DAQ monitor's run attempts, newest first. Reached at the port the portal
     wrote for it, as every portal service is (the service binds 127.0.0.1)."""
     if not _in_set():
-        raise HTTPException(409, f"{DAQ} is not in this project's share set")
+        raise HTTPException(409, f"{DAQ} is not a source of this board, or not in its project's share set")
     root = ROOT
     try:
         port = int((root / DAQ / ".port").read_text().strip())
@@ -117,11 +153,12 @@ def _row(a: dict, run_dir: str) -> dict:
 
 def merge(runs: list, attempts: list, run_dir: str, want: set | None = None) -> tuple[int, int]:
     """Lay the DAQ's attempts over `runs` (in place). `attempts` newest first, so the
-    first of each number is its last attempt. Returns (added, updated)."""
+    first of each number is its last attempt. A run of another source (nptool's run 10) is not
+    the DAQ's run of that number. Returns (added, updated)."""
     last: dict = {}
     for a in attempts:
         last.setdefault(str(a.get("run")), a)
-    by = {str(r.get("run")): r for r in runs if isinstance(r, dict)}
+    by = {str(r.get("run")): r for r in runs if isinstance(r, dict) and (r.get("source") or "manual") in ("manual", "ganil_daq")}
     now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     added = updated = 0
     for k, a in sorted(last.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0):
@@ -178,8 +215,13 @@ def _start() -> None:
 
 @app.get("/api/import/sources")
 def import_sources(_: dict = Depends(signed_in)) -> dict:
-    """What this project may read runs from, and whether it follows it."""
-    return {"ganil_daq": _in_set() and (ROOT / DAQ / ".port").is_file(), "follow": _following()}
+    """The board's sources, whether a run is of none of them (`rest`), what it may read runs from (the DAQ;
+    nptool_runner's project) and whether it follows the DAQ."""
+    have = _sources()
+    keys = {s.get("from") or s.get("id") for s in have}
+    return {"sources": have, "rest": any((r.get("source") or "manual") not in keys for r in DOC.read().get("runs") or []),
+            "ganil_daq": _in_set() and (ROOT / DAQ / ".port").is_file(), "follow": _following(),
+            "nptool": _set().get("nptool_runner") or "" if _reads("nptool_runner") else ""}
 
 
 @app.post("/api/import/ganil_daq")
@@ -194,7 +236,7 @@ def import_follow(body: dict = Body(...), _: dict = Depends(manager)) -> dict:
     """Follow the DAQ (fill new runs by themselves) on or off."""
     on = bool(body.get("on"))
     if on and not _in_set():
-        raise HTTPException(409, f"{DAQ} is not in this project's share set")
+        raise HTTPException(409, f"{DAQ} is not a source of this board, or not in its project's share set")
     DATA.mkdir(parents=True, exist_ok=True)
     FOLLOW.write_text(json.dumps({"ganil_daq": on}))
     return {"follow": on}
@@ -208,7 +250,7 @@ def pipeline_run(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
 
 @app.post("/api/pipeline/queue")
 def pipeline_queue(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
-    """Task `task` for the run records `runs` (ids), one after another."""
+    """Task `task` for the run records `runs` (ids), as many at a time as the settings say."""
     runs = body.get("runs") or []
     if not isinstance(runs, list):
         raise HTTPException(400, "runs is a list of run ids")
@@ -225,6 +267,20 @@ def pipeline_stop(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
 def pipeline_scan(_: dict = Depends(signed_in)) -> dict:
     """Mark as done every task whose output is there already."""
     return {"found": PIPE.scan()}
+
+
+@app.get("/api/pipeline/raw")
+def pipeline_raw(run: str, task: str, _: dict = Depends(signed_in)) -> dict:
+    """The raw files a `scope` task opens for a run, and the set's scope project to open them in."""
+    r, t = PIPE._find(DOC.read(), run, task)
+    if t.get("kind") != "scope" or not fits(t, r):
+        raise HTTPException(400, "not a scope task of this run")
+    return {"paths": raw(t, str(r.get("run") or "")), "project": _set().get("scope") or ""}
+
+
+@app.get("/api/pipeline/progress")
+def pipeline_progress(_: dict = Depends(signed_in)) -> dict:
+    return PIPE.progress()
 
 
 @app.get("/api/pipeline/log")

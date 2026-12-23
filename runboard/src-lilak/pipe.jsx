@@ -1,33 +1,51 @@
 /**
- * The pipeline on the runs' table — a column per task, each cell [run][viewer][info] — the run's
+ * The pipeline on the runs' table — a column per task, each cell [run][view][info] — the run's
  * editor's account of every task, and the DAQ buttons in the menu.
  *
  *   run: ▶ never ran · ✓/✗ ran (asks before running again) · ■ while it runs or waits its turn ·
  *   greyed: not yet (the title says why). The backend decides again when it is pressed (why_not).
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { tr } from 'lilak-ui/i18n.jsx'
-import { PORTAL_BASE, authHeaders, isManager, linkProject, openInService } from 'racklist'
+import { PORTAL_BASE, RackField, authHeaders, isManager, linkProject, openInService } from 'racklist'
+import { fits } from './src.jsx'
 
-const call = async (path, body) => {
-  const r = await fetch(`${PORTAL_BASE}/api/${path}`, body === undefined ? { headers: authHeaders() }
+const ask = async (url, body) => {
+  const r = await fetch(url, body === undefined ? { headers: authHeaders() }
     : { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   const j = await r.json().catch(() => ({}))
-  if (!r.ok) throw new Error(j.detail || `${r.status}`)
+  if (!r.ok) throw new Error(j.detail || j.error || `${r.status}`)
   return j
 }
+export const call = (path, body) => ask(`${PORTAL_BASE}/api/${path}`, body)
 
 // While any row has a task running, the document is read again every few seconds (one timer
 // for the whole table), so … turns into ✓ or ✗ by itself.
 const busy = new Set()
 let poll = null
+// How far the running ones are, { run: { task: percent } }: only those whose log says it.
+let far = {}
+const seers = new Set()
+const look = () => call('pipeline/progress').then((j) => { far = j; seers.forEach((f) => f()) }).catch(() => {})
+const useFar = (run, task) => useSyncExternalStore((f) => { seers.add(f); return () => seers.delete(f) }, () => far[run]?.[task])
 const watch = (key, on, reload) => {
   if (on) busy.add(key); else busy.delete(key)
-  if (busy.size && !poll) poll = setInterval(() => reload?.(), 3000)
+  if (busy.size && !poll) { look(); poll = setInterval(() => { reload?.(); look() }, 3000) }
   if (!busy.size && poll) { clearInterval(poll); poll = null }
 }
 
 const toViewer = (path) => openInService('data_viewer', linkProject('data_viewer') || 'data_viewer', `root:${path}`)
+
+/** The run's raw data in scope: the backend names the files, scope opens them (as its Browse does,
+ *  with the index where its settings say), and the portal goes there: scope shows what it has open. */
+async function openRaw(r, t) {
+  const { paths, project } = await call(`pipeline/raw?run=${encodeURIComponent(r.id)}&task=${encodeURIComponent(t.id)}`)
+  if (!project) throw new Error(tr('rb_scope_noset'))
+  let indexAt = 'data'
+  try { indexAt = JSON.parse(localStorage.getItem('scope-prefs') || '{}').indexAt || indexAt } catch { /* its default */ }
+  await ask(`/pp/scope/${project}/api/open`, { paths, rootBranch: null, indexAt })
+  openInService('scope', project, `run ${r.run}`)
+}
 
 /** Why a task cannot run for this run yet, as far as the page can tell ('' = it may). */
 function waiting(r, t, tasks) {
@@ -66,28 +84,54 @@ const RAN = new Set(['ok', 'failed'])
 
 /** One task's cell on a run's row: run (▶, or ✓/✗ when it ran — asks before running again;
  *  ■ while it runs or waits its turn), viewer (its .root in data_viewer), info (the run's editor). */
-export function PipeCell({ r, ctx, i }) {
+export function PipeCell({ r, ctx, i, inInfo = false }) {
   const t = taskAt(ctx.doc, i)
   const st = (t && r.pipe?.[t.id]) || {}
   const live = st.state === 'running' || st.state === 'queued'
-  useEffect(() => { watch(`${r.id}:${i}`, live, ctx.reload); return () => watch(`${r.id}:${i}`, false) }, [r.id, i, live])  // eslint-disable-line react-hooks/exhaustive-deps
+  const key = `${inInfo ? 'info:' : ''}${r.id}:${i}`
+  useEffect(() => { watch(key, live, ctx.reload); return () => watch(key, false) }, [key, live])  // eslint-disable-line react-hooks/exhaustive-deps
+  const pct = useFar(r.id, t?.id)
   const [armed, setArmed] = useArm()
-  if (!t) return null
+  // The press is answered on the button itself: … while it is sent, ⚠ when refused (the title
+  // says why, as does the footer) until the next press or the state changes.
+  const [sending, setSending] = useState(false)
+  const [refused, setRefused] = useState('')
+  useEffect(() => setRefused(''), [st.state])
+  if (!t || !fits(r, t)) return null
   const tasks = chain(ctx.doc?.tasks)
   const hush = (e) => e.stopPropagation()
+  if (t.kind === 'scope') {
+    const open = async (e) => {
+      hush(e)
+      setRefused('')
+      setSending(true)
+      try { await openRaw(r, t) } catch (err) { setRefused(err.message); ctx.say?.(`${r.run} · ${t.name}: ${err.message}`) }
+      finally { setSending(false) }
+    }
+    return (
+      <span className="rb-chip">
+        <button type="button" className={refused ? 'bad' : ''} disabled={sending} title={refused || tr('rb_pipe_scope')} onClick={open}>
+          {sending ? '… ' : refused ? '⚠ ' : ''}scope</button>
+      </span>
+    )
+  }
   const send = (path) => async (e) => {
     hush(e)
     setArmed(false)
+    setRefused('')
+    setSending(true)
     try { await call(path, { run: r.id, task: t.id }); ctx.reload?.() }
-    catch (err) { ctx.say?.(`${r.run} · ${t.name}: ${err.message}`) }
+    catch (err) { setRefused(err.message); ctx.say?.(`${r.run} · ${t.name}: ${err.message}`) }
+    finally { setSending(false) }
   }
   const why = waiting(r, t, tasks) || (isManager() ? '' : tr('rb_pipe_manager'))
   let run
   if (live) {
+    const at = st.state === 'running' ? pct : undefined
     run = (
-      <button type="button" className="run" disabled={!isManager() || st.stopping}
+      <button type="button" className={at == null ? 'run' : 'run far'} style={at == null ? undefined : { '--far': `${at}%` }} disabled={!isManager() || st.stopping}
         title={st.state === 'queued' ? tr('rb_pipe_unqueue') : tr('rb_pipe_stop')} onClick={send('pipeline/stop')}>
-        {st.state === 'queued' ? tr('rb_pipe_queued') : tr('rb_pipe_running')} ■</button>)
+        {st.state === 'queued' ? tr('rb_pipe_queued') : at == null ? tr('rb_pipe_running') : `${at}%`} ■</button>)
   } else if (RAN.has(st.state)) {
     run = (
       <button type="button" className={armed ? 'arm' : st.state === 'ok' ? 'ok' : 'bad'} disabled={!!why}
@@ -99,23 +143,29 @@ export function PipeCell({ r, ctx, i }) {
       <button type="button" disabled={!!why} title={why || tr('rb_pipe_run')} onClick={send('pipeline/run')}>
         ▶ {tr('rb_pipe_btn_run')}</button>)
   }
+  if (sending) run = <button type="button" disabled>… {tr('rb_pipe_btn_run')}</button>
+  else if (refused) {
+    run = (
+      <button type="button" className="bad" title={`${refused} · ${tr('rb_pipe_run')}`} onClick={send('pipeline/run')}>
+        ⚠ {tr('rb_pipe_btn_run')}</button>)
+  }
   const root = st.state === 'ok' && /\.root$/.test(st.output || '')
   return (
     <span className="rb-chip">
       {run}
       <button type="button" disabled={!root} title={root ? `${tr('rb_pipe_view')} — ${st.output}` : tr('rb_pipe_noview')}
         onClick={(e) => { hush(e); toViewer(st.output) }}>{tr('rb_pipe_btn_viewer')}</button>
-      <button type="button" title={tr('rb_pipe_info')} onClick={(e) => { hush(e); ctx.openItem?.(r.id) }}>{tr('rb_pipe_btn_info')}</button>
+      {!inInfo && <button type="button" title={tr('rb_pipe_info')} onClick={(e) => { hush(e); ctx.openItem?.(r.id) }}>{tr('rb_pipe_btn_info')}</button>}
     </span>
   )
 }
 
-/** The column's own ▶ beside its name: this task for every picked run, one after another.
+/** The column's own ▶ beside its name: this task for every picked run, as many at once as the settings say.
  *  Runs that ran it already are counted and the button asks again first. */
 export function PipeHead({ i, h }) {
   const [armed, setArmed] = useArm()
   const t = taskAt(h.doc, i)
-  if (!t || !isManager()) return null
+  if (!t || t.kind === 'scope' || !isManager()) return null
   const picked = h.picked()
   const ran = picked.filter((r) => RAN.has(r.pipe?.[t.id]?.state)).length
   const go = async (e) => {
@@ -130,9 +180,28 @@ export function PipeHead({ i, h }) {
     } catch (err) { h.say?.(`${t.name}: ${err.message}`) }
   }
   return (
-    <button type="button" className={`rb-head${armed ? ' arm' : ''}`} onClick={go}
-      title={armed ? tr('rb_pipe_again_n', ran, picked.length) : tr('rb_pipe_run_picked', picked.length)}>
+    <button type="button" className={`rb-head${armed ? ' arm' : ''}`} onClick={go} disabled={!picked.length}
+      title={!picked.length ? tr('rb_pipe_pick') : armed ? tr('rb_pipe_again_n', ran, picked.length) : tr('rb_pipe_run_picked', picked.length)}>
       {armed ? tr('rb_pipe_again_q') : '▶'}</button>
+  )
+}
+
+/** The settings tab's own part: how many tasks run at once (backend pipeline.py cap). */
+export function RunSettings({ api }) {
+  const set = api.doc.settings || {}
+  const now = String(set.max_runs || 5)
+  const [v, setV] = useState(now)
+  useEffect(() => setV(now), [now])
+  const n = Math.floor(Number(v))
+  const put = () => { if (n >= 1 && String(n) !== now) api.commit({ settings: { ...set, max_runs: n } }, `${tr('rb_set_max')} ${n}`); else setV(now) }
+  return (
+    <div className="rl-rec">
+      <RackField label={tr('rb_set_max')}>
+        <input type="number" className="rl-in" min="1" step="1" style={{ width: 70 }} value={v} aria-label={tr('rb_set_max')}
+          onChange={(e) => setV(e.target.value)} onBlur={put} onKeyDown={(e) => { if (e.key === 'Enter') put() }} />
+        <span className="rl-hint">{tr('rb_set_max_hint')}</span>
+      </RackField>
+    </div>
   )
 }
 
@@ -147,18 +216,20 @@ const took = (a, b) => {
 }
 
 /** The run's editor: every task — what it runs, on what, for this run, and how it went. */
-export function PipeInfo({ rec, ctx }) {
+export function PipeInfo({ rec: form, ctx }) {
   const tasks = chain(ctx?.doc?.tasks)
-  const [log, setLog] = useState('')
+  // The document's copy, not the form's: `pipe` is the backend's and changes while the editor is open.
+  const rec = ctx?.doc?.runs?.find((x) => x.id === form?.id) || form
   if (!rec?.id) return null
   if (!tasks.length) return <span className="rl-dim">{tr('rb_pipe_none')}</span>
   const num = String(rec.run || '').match(/\d+/)?.[0] || ''
   return (
     <div className="rb-info">
-      {tasks.map((t) => {
+      {tasks.map((t, i) => {
+        if (!fits(rec, t)) return null
         const st = rec.pipe?.[t.id] || {}
-        const rows = [
-          [tr('rb_i_state'), st.state ? `${tr(`rb_st_${st.state}`)}${st.state === 'failed' ? ` — ${failWhy(st)}` : ''}` : tr('rb_st_none')],
+        const rows = t.kind === 'scope' ? [[tr('rb_t_kind'), t.kind], [tr('rb_t_input'), fill(t.input, num)]] : [
+          [tr('rb_i_state'), st.state ? `${tr(`rb_st_${st.state}`)}${st.state === 'failed' && failWhy(st, true) ? ` — ${failWhy(st, true)}` : ''}` : tr('rb_st_none')],
           [tr('rb_t_kind'), t.kind], [tr('rb_t_target'), t.target],
           [tr('rb_t_input'), fill(t.input, num)], [tr('rb_t_output'), fill(t.output, num)],
           [tr('rb_t_after'), t.after], [tr('rb_t_timeout'), t.timeout ? `${t.timeout} min` : ''],
@@ -169,13 +240,8 @@ export function PipeInfo({ rec, ctx }) {
         ].filter(([, v]) => v !== '' && v != null)
         return (
           <section key={t.id}>
-            <h4>{t.name}
-              {st.state && st.state !== 'queued' && (
-                <button type="button" className="rl-btn" onClick={() => setLog(log === t.id ? '' : t.id)}>
-                  {log === t.id ? tr('rb_pipe_log_hide') : tr('rb_pipe_log')}</button>)}
-            </h4>
+            <h4>{t.name} <PipeCell r={rec} ctx={ctx} i={i} inInfo /></h4>
             <dl>{rows.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{String(v)}</dd></div>)}</dl>
-            {log === t.id && <LogView tab={{ run: rec.id, task: t.id }} />}
           </section>
         )
       })}
@@ -184,28 +250,97 @@ export function PipeInfo({ rec, ctx }) {
 }
 
 // Why a ✗: stopped by someone, over its time, lost in a restart, or its exit / missing output.
-const failWhy = (st) => [st.stopped ? tr('rb_pipe_stopped', st.stopped) : st.timeout ? tr('rb_pipe_timeout')
-  : st.lost ? tr('rb_pipe_lost') : '', tr('rb_pipe_log')].filter(Boolean).join(' · ')
+// In info (`here`) the reason and the log have lines of their own.
+const failWhy = (st, here = false) => [st.stopped ? tr('rb_pipe_stopped', st.stopped) : st.timeout ? tr('rb_pipe_timeout')
+  : st.lost ? tr('rb_pipe_lost') : here ? '' : st.why || '', !here && tr('rb_pipe_log')].filter(Boolean).join(' · ')
 
-/** A task's output, as the run wrote it (a view tab). */
-export function LogView({ tab }) {
+/** The run's editor: the output of every task that ran for it, read again while one runs. */
+export function PipeLogs({ rec: form, ctx }) {
+  const rec = ctx?.doc?.runs?.find((x) => x.id === form?.id) || form
+  const ran = chain(ctx?.doc?.tasks).filter((t) => { const s = rec?.pipe?.[t.id]?.state; return s && s !== 'queued' })
+  if (!rec?.id) return null
+  if (!ran.length) return <span className="rl-dim">{tr('rb_pipe_nologs')}</span>
+  return (
+    <div className="rb-info">
+      {ran.map((t) => (
+        <section key={t.id}>
+          <h4>{t.name} <span className="rl-dim">{tr(`rb_st_${rec.pipe[t.id].state}`)}</span></h4>
+          <LogView tab={{ run: rec.id, task: t.id }} live={rec.pipe[t.id].state === 'running'} />
+        </section>))}
+    </div>
+  )
+}
+
+/** A task's output, as the run wrote it (a view tab; read again every 3 s while `live`). It stands at
+ *  the newest line and goes on with it, unless it was scrolled up to read. */
+export function LogView({ tab, live = true }) {
   const [text, setText] = useState('')
+  const box = useRef(null)
+  const end = useRef(true)
+  useLayoutEffect(() => { if (end.current && box.current) box.current.scrollTop = box.current.scrollHeight }, [text])
   useEffect(() => {
     let on = true
     const get = () => call(`pipeline/log?run=${encodeURIComponent(tab.run)}&task=${encodeURIComponent(tab.task)}`)
       .then((j) => on && setText(j.text || tr('rb_pipe_nolog'))).catch((e) => on && setText(e.message))
     get()
-    const t = setInterval(get, 3000)
+    const t = live ? setInterval(get, 3000) : null
     return () => { on = false; clearInterval(t) }
-  }, [tab.run, tab.task])
-  return <pre className="rb-log">{text}</pre>
+  }, [tab.run, tab.task, live])
+  const seen = (e) => { const b = e.currentTarget; end.current = b.scrollHeight - b.scrollTop - b.clientHeight < 20 }
+  return <pre className="rb-log" ref={box} onScroll={seen}>{text}</pre>
 }
 
-/** The menu's: fill runs from the DAQ of this project's set, follow it, find what was made already. */
+/** nptool_runner's own record of its runs (its projects' ledgers), laid over `runs`: a run is its
+ *  project, number and kind. What nptool owns is written again; the rest only when the run is new. */
+export function mergeNp(runs, got, now = new Date().toISOString()) {
+  const pad = (n) => String(n).padStart(2, '0')
+  const key = (n) => (n ? `${n.project}#${n.run}#${n.kind || ''}` : '')
+  const out = [...runs]
+  const at = new Map(out.map((r, i) => [key(r.nptool), i]).filter(([k]) => k))
+  let added = 0, updated = 0
+  for (const g of [...got].sort((a, b) => a.run - b.run)) {
+    const own = { size: g.size || 0, datafiles: g.output_path ? `${g.output_path}  ${g.size || 0}` : '',
+      // in the order they are stored (keys sorted), so an unchanged run compares equal
+      nptool: { events: g.events || '', kind: g.kind || '', project: g.project, run: g.run, status: g.status || '' } }
+    const i = at.get(key(own.nptool))
+    if (i == null) {
+      const d = new Date(g.time_utc)
+      const ok = !Number.isNaN(d.getTime())
+      at.set(key(own.nptool), out.length)
+      out.push({ id: crypto.randomUUID(), createdAt: now, updatedAt: now, run: String(g.run), source: 'nptool_runner',
+        title: [g.label, g.kind, g.project].filter(Boolean).join(' · '),
+        date: ok ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : '',
+        time: ok ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : '', ...own })
+      added += 1
+    } else if (Object.keys(own).some((k) => JSON.stringify(out[i][k]) !== JSON.stringify(own[k]))) {
+      out[i] = { ...out[i], ...own, updatedAt: now }
+      updated += 1
+    }
+  }
+  return { runs: out, added, updated }
+}
+
+/** Draws nothing: while the board follows the DAQ, the open page reads the document again too, so a run
+ *  the backend filled in shows by itself. Asked first, so a backend that is down is not an error on the page. */
+export function KeepFresh({ reload }) {
+  const now = useRef(reload)
+  now.current = reload
+  useEffect(() => {
+    const look = () => { if (!document.hidden) call('import/sources').then((s) => { if (s.follow) now.current?.() }).catch(() => {}) }
+    const t = setInterval(look, 15000)
+    document.addEventListener('visibilitychange', look)      // back on this tab: at once
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', look) }
+  }, [])
+  return null
+}
+
+/** The menu's: fill runs from the DAQ or the nptool_runner of this project's set, follow the DAQ,
+ *  find what was made already. */
 export function DaqCommands({ api }) {
   const [src, setSrc] = useState(null)
   const [busy, setBusy] = useState(false)
-  useEffect(() => { call('import/sources').then(setSrc).catch(() => setSrc({})) }, [])
+  const sources = JSON.stringify(api.doc?.sources || [])      // one taken off takes its button along
+  useEffect(() => { call('import/sources').then(setSrc).catch(() => setSrc({})) }, [sources])
   const go = (fn) => async () => {
     setBusy(true)
     try { await fn() } catch (e) { api.setNote?.(e.message) } finally { setBusy(false) }
@@ -216,6 +351,12 @@ export function DaqCommands({ api }) {
     api.reload?.()
   })
   const follow = go(async () => setSrc({ ...src, ...(await call('import/follow', { on: !src.follow })) }))
+  const np = src?.nptool
+  const pullNp = go(async () => {
+    const m = mergeNp(api.doc?.runs || [], await ask(`/pp/nptool_runner/${np}/api/np/runs`))
+    if (m.added || m.updated) { if (!(await api.commit({ runs: m.runs }))) return }
+    api.setNote?.(tr('rb_daq_done', m.added, m.updated))
+  })
   const scan = go(async () => {
     const j = await call('pipeline/scan', {})
     api.setNote?.(tr('rb_pipe_found', j.found))
@@ -223,11 +364,12 @@ export function DaqCommands({ api }) {
   })
   return (
     <>
-      {src?.ganil_daq && <button type="button" className="rl-btn" disabled={busy} onClick={pull}>{tr('rb_daq_pull')}</button>}
+      {src?.ganil_daq && <button type="button" className="rl-btn" disabled={busy} onClick={pull} title={tr('rb_daq_pull_hint')}>{tr('rb_daq_pull')}</button>}
       {src?.ganil_daq && isManager() && (
         <button type="button" className="rl-btn" disabled={busy} onClick={follow} title={tr('rb_daq_follow_hint')}>
           {src.follow ? tr('rb_daq_follow_on') : tr('rb_daq_follow_off')}</button>)}
-      {!!api.doc?.tasks?.length && <button type="button" className="rl-btn" disabled={busy} onClick={scan}>{tr('rb_pipe_scan')}</button>}
+      {np && isManager() && <button type="button" className="rl-btn" disabled={busy} onClick={pullNp} title={tr('rb_np_pull_hint')}>{tr('rb_np_pull')}</button>}
+      {!!api.doc?.tasks?.length && <button type="button" className="rl-btn" disabled={busy} onClick={scan} title={tr('rb_pipe_scan_hint')}>{tr('rb_pipe_scan')}</button>}
     </>
   )
 }

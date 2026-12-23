@@ -13,9 +13,16 @@ in its file, input and output are that number.
     auto    run by itself as soon as `after` finished well (once per chain: a ring of autos stops)
     timeout minutes it may take; then it is stopped (empty: no limit)
 
+    source  the sources whose runs it is for, a list ([]: none; one name, or 'none', as once stored); empty: every run
+
+One more kind, `scope`, runs nothing: its one button opens the run's raw data (the files its `input`
+matches) in the scope service. raw() says which files; the page hands them to scope.
+
 A task runs in its own process group, so ■ (stop), a timeout and a restart reach its children.
 The shell is a login shell because that is where ROOT's and LILAK's setup live on the hosts
 (thisroot.sh in .zprofile / .bash_profile); a portal started by launchd or systemd has none.
+
+At most `settings.max_runs` tasks run at once (5 unless set); one started past that waits its turn.
 
 A run's state per task is kept on the run, `pipe: {task id: {state, at, end, exit, output}}`,
 state running | ok | failed. Only a manager starts a task (it runs on this host), and only in
@@ -39,8 +46,12 @@ from fastapi import HTTPException
 from lilak_portal_auth import reach, require_reach, say
 
 KINDS = ("lilak", "root", "python", "bash")
+CAP = 5                                           # tasks at once, unless the settings say (ten filled a 3 GB host, 2026-12-22)
 LILAK_PATH = Path(os.environ.get("LILAK_PATH") or Path.home() / "Research" / "lilak").expanduser()
 SAFE = re.compile(r"[A-Za-z0-9_./+~-]+")         # a path that goes into a shell line and a C++ string
+# How far a LILAK run is, in its log: "Execute Event 99 (100/2100)" (an input tree) or
+# "New merged event! … event 100/2100" (raw CoBo files). A log without the total says nothing.
+STEP = re.compile(r"(?:Execute Event \d+ \(|New merged event!.*? event )(\d+)/(\d+)")
 GLOB = re.compile(r"[A-Za-z0-9_./+~*?\[\]-]+")    # an input or output: a path or a glob, never run
 # Never handed to a task: the portal's keys and anything that looks like a secret (lilak_flow's run_env).
 SECRET_RX = re.compile(r"^PORTAL_|KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
@@ -64,6 +75,34 @@ def fill(text: str, run: str) -> str:
         raise HTTPException(400, say(f"경로의 {{}} 는 {{run}} 이나 {{run:04d}} 만 됩니다: {text}",
                                      f"Only {{run}} or {{run:04d}} may stand in braces: {text}"))
     return out
+
+
+def fits(task: dict, run: dict) -> bool:
+    """Is the task for this run's source? Run 10 of the DAQ and run 10 of nptool are two runs."""
+    on = task.get("source")
+    return on in (None, "") or (run.get("source") or "manual") in (on if isinstance(on, list) else [on])
+
+
+def raw(task: dict, run: str) -> list:
+    """The run's files a `scope` task opens: what its `input` matches (from its file's folder, else
+    the LILAK folder), as real paths and only in folders the portal approved."""
+    if not re.search(r"\d", str(run or "")):
+        raise HTTPException(400, say("런 번호가 없습니다.", "The run has no number."))
+    s = fill(str(task.get("input") or "").strip(), run)
+    if not s or not GLOB.fullmatch(s) or ".." in s.split("/"):
+        raise HTTPException(400, say(f"입력 경로가 올바르지 않습니다: {s!r}", f"Not a usable input path: {s!r}"))
+    p = Path(s).expanduser()
+    if not p.is_absolute():
+        t = str(task.get("target") or "").strip()
+        p = (paths(task, run)["dir"] if t else LILAK_PATH) / p
+    hits = sorted({os.path.realpath(h) for h in glob.glob(str(p)) if os.path.isfile(h)})
+    if not hits:
+        raise HTTPException(404, say(f"이 런의 raw 파일이 없습니다: {p}", f"No raw files for this run: {p}"))
+    no = sorted({os.path.dirname(h) for h in hits if not reach(os.path.dirname(h), WHY)})
+    if no:
+        raise HTTPException(409, say(f"포털이 이 폴더를 아직 승인하지 않았습니다: {', '.join(no)} — 매니저가 계정 메뉴의 '바깥 경로'에서 승인합니다.",
+                                     f"The portal has not approved these folders yet: {', '.join(no)} — a manager approves them under Outside paths."))
+    return hits
 
 
 def number(run: str) -> int:
@@ -155,6 +194,31 @@ def _mark(d: dict, tid: str, run) -> str:
         return ""
 
 
+def cap(d: dict) -> int:
+    """How many tasks may run at once (settings.max_runs, the settings tab)."""
+    # ponytail: counted per board; two boards on one host each have their own.
+    try:
+        return max(1, int((d.get("settings") or {}).get("max_runs") or CAP))
+    except (TypeError, ValueError):
+        return CAP
+
+
+def going(d: dict) -> int:
+    return sum(isinstance(st, dict) and st.get("state") == "running"
+               for r in d.get("runs") or [] if isinstance(r, dict) for st in (r.get("pipe") or {}).values())
+
+
+def before(d: dict, t: dict) -> dict | None:
+    """The task this one comes after."""
+    return next((x for x in d.get("tasks") or [] if t.get("after") and t["after"] in (x.get("name"), x.get("id"))), None)
+
+
+def _waits(d: dict, r: dict, t: dict) -> bool:
+    """The task comes after another that has not ended well for this run yet."""
+    after = before(d, t)
+    return bool(t.get("after")) and (after is None or (r.get("pipe") or {}).get(after["id"], {}).get("state") != "ok")
+
+
 def _kill(pid: int) -> None:
     """The task's whole process group (it was started in a session of its own)."""
     try:
@@ -166,14 +230,31 @@ def _kill(pid: int) -> None:
 class Pipeline:
     def __init__(self, doc, data: Path):
         self.doc, self.logs = doc, data / "pipeline"
-        self._start = threading.Lock()            # one start at a time: "already running" holds
-        self._q = collections.deque()             # (run id, task id, who): the picked runs, one after another
+        self._start = threading.RLock()           # one start at a time: "already running" and cap() hold
+        self._q = collections.deque()             # (run id, task id, who, chain): waiting for a place
         self._draining = False
 
     def log(self, rid: str, tid: str) -> Path:
         # no dots: ".." would climb out of logs/ and read any *.log in the data folder
         safe = lambda s: re.sub(r"[^\w-]", "_", s)  # noqa: E731
         return self.logs / safe(rid) / (safe(tid) + ".log")
+
+    def progress(self) -> dict:
+        """{run id: {task id: percent}} of the running tasks whose log says how many events there are in all."""
+        out: dict = {}
+        for r in self.doc.read().get("runs") or []:
+            for tid, st in ((r.get("pipe") or {}) if isinstance(r, dict) else {}).items():
+                if not isinstance(st, dict) or st.get("state") != "running":
+                    continue
+                try:
+                    with self.log(str(r["id"]), tid).open("rb") as f:
+                        f.seek(max(0, f.seek(0, 2) - 65536))
+                        got = STEP.findall(f.read().decode(errors="replace"))
+                except OSError:
+                    continue
+                if got and int(got[-1][1]) > 0:
+                    out.setdefault(r["id"], {})[tid] = min(100, int(got[-1][0]) * 100 // int(got[-1][1]))
+        return out
 
     # -- the document ---------------------------------------------------------
     def _change(self, fn, who: str = "runboard"):
@@ -211,13 +292,14 @@ class Pipeline:
     # -- running --------------------------------------------------------------
     def why_not(self, d: dict, r: dict, t: dict, queued: bool = False) -> str:
         """'' when the task may run for this run now, else why not (the button's reason)."""
+        if not fits(t, r):
+            return say("이 런의 소스에 붙은 작업이 아닙니다.", "This task is not for runs of this source.")
         st = (r.get("pipe") or {}).get(t["id"], {}).get("state")
         if st == "running":
             return say("이미 돌고 있습니다.", "It is running already.")
         if st == "queued" and not queued:
             return say("차례를 기다리고 있습니다.", "It is waiting its turn.")
-        after = next((x for x in d.get("tasks") or [] if x.get("name") == t.get("after") or x.get("id") == t.get("after")), None)
-        if t.get("after") and (after is None or (r.get("pipe") or {}).get(after["id"], {}).get("state") != "ok"):
+        if _waits(d, r, t):
             return say(f"먼저 '{t.get('after')}'이(가) 끝나야 합니다.", f"'{t.get('after')}' has to finish first.")
         if not re.search(r"\d", str(r.get("run") or "")):   # else RUN=0 and {run} = 0: another run's files
             return say("런 번호가 없습니다.", "The run has no number.")
@@ -238,9 +320,21 @@ class Pipeline:
         with self._start:
             d = self.doc.read()
             r, t = self._find(d, rid, tid)
+            if t.get("kind") == "scope":
+                raise HTTPException(400, say("이 작업은 돌리는 것이 아니라 scope로 엽니다.", "This task opens in scope; there is nothing to run."))
             no = self.why_not(d, r, t, queued)
             if no:
+                # Refused: the run shows ✗ with why (and its log says so), not "never ran" — as a
+                # refused turn in the queue does. One running or waiting, or waiting on the task
+                # before it (it follows that one by itself), or not this source's, is left as it is.
+                if ((r.get("pipe") or {}).get(tid) or {}).get("state") not in ("running", "queued") and fits(t, r) and not _waits(d, r, t):
+                    log = self.log(rid, tid)
+                    log.parent.mkdir(parents=True, exist_ok=True)
+                    log.write_text(f"(not started) {no}\n")
+                    self._set(rid, tid, {"state": "failed", "at": _now(), "end": _now(), "by": who, "why": no})
                 raise HTTPException(409, no)
+            if not queued and going(d) >= cap(d):     # full: it waits its turn, and starts by itself
+                return self._put(rid, tid, who, (r.get("pipe") or {}).get(tid) or {}, chain)
             p = paths(t, str(r["run"]))
             for x in {p["dir"], p["output"].parent if p["output"] else p["dir"]}:
                 require_reach(x, WHY)
@@ -290,53 +384,79 @@ class Pipeline:
                              "state": "ok" if ok else "failed", "end": _now(), "exit": rc, "output": got})
 
     def queue(self, rids: list, tid: str, who: str) -> dict:
-        """The picked runs, one after another: forty reco started at once would choke the host.
-        A run already waiting or running is left as it is; the state it had is kept (`prev`)."""
+        """The picked runs, as many at a time as cap() says. A run already waiting or running is
+        left as it is; the state it had is kept (`prev`)."""
         n = 0
         with self._start:
             d = self.doc.read()
             for rid in dict.fromkeys(str(x) for x in rids):
                 try:
-                    r, _t = self._find(d, rid, tid)
+                    r, t = self._find(d, rid, tid)
                 except HTTPException:
+                    continue
+                if t.get("kind") == "scope" or not fits(t, r):
                     continue
                 st = (r.get("pipe") or {}).get(tid) or {}
                 if st.get("state") in ("running", "queued"):
                     continue
-                self._q.append((rid, tid, who))
-                self._set(rid, tid, {"state": "queued", "at": _now(), "by": who, "prev": st or None})
+                self._put(rid, tid, who, st)
                 n += 1
-            if n and not self._draining:
-                self._draining = True
-                threading.Thread(target=self._drain, daemon=True).start()
         return {"queued": n}
+
+    def _put(self, rid: str, tid: str, who: str, had: dict, chain: frozenset = frozenset()) -> dict:
+        """Into the queue (under _start); the thread that empties it runs while there is something in it."""
+        st = {"state": "queued", "at": _now(), "by": who, "prev": had or None}
+        self._q.append((rid, tid, who, chain))
+        self._set(rid, tid, st)
+        if not self._draining:
+            self._draining = True
+            threading.Thread(target=self._drain, daemon=True).start()
+        return st
+
+    def _ready(self) -> tuple | None:
+        """The first in the queue that may start now: there is room, and the task it comes after is
+        not itself waiting or running for that run."""
+        d = self.doc.read()
+        busy = going(d)
+        if busy >= cap(d):
+            return None
+        for job in self._q:
+            try:
+                r, t = self._find(d, job[0], job[1])
+            except HTTPException:
+                return job                           # gone meanwhile: start() says so
+            b = before(d, t)
+            if not b or ((r.get("pipe") or {}).get(b["id"]) or {}).get("state") not in ("running", "queued"):
+                return job
+        return None if busy else self._q[0]          # all wait on each other: the first is refused, saying why
 
     def _drain(self) -> None:
         try:
-            self._drain_q()
-        except Exception:                            # never left marked as draining: the next queue() starts one again
+            while True:
+                with self._start:                    # picked and started in one go: no press takes the place between
+                    if not self._q:
+                        self._draining = False       # in the same lock _put() looks at it under
+                        return
+                    job = self._ready()
+                    if job:
+                        self._q.remove(job)
+                        self._go(*job)
+                if not job:
+                    time.sleep(1)
+        except Exception:                            # never left marked as draining: the next _put() starts one again
             with self._start:
                 self._draining = False
             raise
 
-    def _drain_q(self) -> None:
-        while True:
-            with self._start:
-                if not self._q:
-                    self._draining = False           # in the same lock queue() looks at it under
-                    return
-                rid, tid, who = self._q.popleft()
+    def _go(self, rid: str, tid: str, who: str, chain: frozenset) -> None:
+        try:
+            self.start(rid, tid, who, chain, queued=True)
+        except Exception as e:                       # not ready after all, or could not start: said on the run, the next one goes
+            why = str(e.detail) if isinstance(e, HTTPException) else f"{type(e).__name__}: {e}"
             try:
-                self.start(rid, tid, who, queued=True)
-            except Exception as e:                   # not ready after all, or could not start: said on the run, the next one goes
-                why = str(e.detail) if isinstance(e, HTTPException) else f"{type(e).__name__}: {e}"
-                try:
-                    self._set(rid, tid, {"state": "failed", "at": _now(), "end": _now(), "by": who, "why": why})
-                except Exception:
-                    pass
-                continue
-            while (rid, tid) in _procs:
-                time.sleep(1)
+                self._set(rid, tid, {"state": "failed", "at": _now(), "end": _now(), "by": who, "why": why})
+            except Exception:
+                pass
 
     def stop(self, rid: str, tid: str, who: str) -> dict:
         """■: the task's process group is ended; its state then becomes failed, saying so.
@@ -346,12 +466,8 @@ class Pipeline:
             r, _t = self._find(d, rid, tid)
             st = (r.get("pipe") or {}).get(tid) or {}
             if st.get("state") == "queued":
-                try:
-                    self._q.remove((rid, tid, st.get("by") or who))
-                except ValueError:
-                    for x in list(self._q):
-                        if x[:2] == (rid, tid):
-                            self._q.remove(x)
+                for x in [x for x in self._q if x[:2] == (rid, tid)]:
+                    self._q.remove(x)
                 self._set(rid, tid, st.get("prev") or None)
                 return {"stopped": True}
             if st.get("state") != "running":
@@ -370,8 +486,10 @@ class Pipeline:
         so two autos that wait on each other do not go round for ever."""
         d = self.doc.read()
         t = next((x for x in d.get("tasks") or [] if x.get("id") == tid), {})
+        r = next((x for x in d.get("runs") or [] if isinstance(x, dict) and x.get("id") == rid), {})
         for n in d.get("tasks") or []:
-            if n.get("auto") and n.get("after") in (t.get("name"), tid) and n.get("id") not in chain:
+            if (n.get("auto") and n.get("after") in (t.get("name"), tid) and n.get("id") not in chain
+                    and n.get("kind") != "scope" and fits(n, r)):
                 try:
                     self.start(rid, n["id"], "runboard", chain)
                 except HTTPException:
@@ -387,7 +505,8 @@ class Pipeline:
                     continue
                 for t in d.get("tasks") or []:
                     have = (r.get("pipe") or {}).get(t.get("id"), {})
-                    if have.get("state") in ("running", "failed") or not t.get("output"):
+                    if (have.get("state") in ("running", "failed") or not t.get("output")
+                            or t.get("kind") == "scope" or not fits(t, r)):
                         continue
                     try:
                         got = found(paths(t, str(r["run"]))["output"])

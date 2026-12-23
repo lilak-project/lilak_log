@@ -5,13 +5,21 @@ import 'racklist/rack.css'
 import './runboard.css'
 import { tr } from 'lilak-ui/i18n.jsx'
 import def from './def.jsx'
-import { DaqCommands, LogView } from './pipe.jsx'
+import { begin } from './src.jsx'
+import { DaqCommands, KeepFresh, LogView, RunSettings, call } from './pipe.jsx'
 
 // The runs, every file they carry (racklist/uploads.jsx), the DAQ's buttons in the menu
 // and a task's output in a tab of its own (pipe.jsx).
 const slots = {
   tabs: [filesTab('files', { label: tr('rb_tab_files') })],
   commands: (api) => <DaqCommands api={api} />,
+  barTools: (api) => <KeepFresh reload={api.reload} />,
+  settings: (api) => <RunSettings api={api} />,
   views: { log: (tab) => <LogView tab={tab} /> },
 }
-createRoot(document.getElementById('root')).render(<RackService def={def} slots={slots} />)
+// The board's sources decide the runs' tabs, so they are asked first (and written from the project's
+// share set the first time); unanswered, the tabs come with the document.
+call('import/sources').catch(() => ({})).then((s) => {
+  begin(s)
+  createRoot(document.getElementById('root')).render(<RackService def={def} slots={slots} />)
+})

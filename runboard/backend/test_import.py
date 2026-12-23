@@ -16,3 +16,8 @@ assert r472["title"] == "mine" and r472["source"] == "manual" and r472["size"] =
 assert merge(runs, attempts, "/run") == (0, 0)            # again: nothing new
 assert merge(runs, attempts, "/run", {"999"}) == (0, 0)   # only the runs asked for
 print("ok")
+# another source's run of the same number is not the DAQ's: the DAQ gets a row of its own
+runs = [{"id": "n", "run": "10", "source": "nptool_runner", "title": "sim"}]
+assert merge(runs, [A(10, "daq", "2026-12-11T11:00:00+00:00", 5)], "/run") == (1, 0)
+assert next(r for r in runs if r["id"] == "n") == {"id": "n", "run": "10", "source": "nptool_runner", "title": "sim"}
+print("ok sources")

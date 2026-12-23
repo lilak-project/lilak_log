@@ -96,10 +96,11 @@ st4 = state(doc, "r4", "L")
 pipeline._kill(st4["pid"])
 st = until(doc, "r4", "L", ("ok", "failed"), 100)
 assert st.get("adopted"), st
-# the column's ▶: the picked runs one after another, never two at once; a waiting one can be taken out
+# the column's ▶ with room for one: the picked runs one after another; a waiting one can be taken out
 (d / "w/q.sh").write_text("echo start $RUN >> q.txt; sleep 0.4; echo end $RUN >> q.txt\n")
 with doc.lock:
     cur = doc.read(); cur["tasks"].append({"id": "Q", "name": "Q", "kind": "bash", "target": str(d / "w/q.sh")})
+    cur["settings"] = {"max_runs": 1}
     doc.write(cur, replaces=doc.read())
 assert p.queue(["r2", "r3", "r4", "nope"], "Q", "t") == {"queued": 3}
 assert p.queue(["r2"], "Q", "t") == {"queued": 0}           # waiting already
@@ -152,4 +153,50 @@ with doc.lock:
 d_ = doc.read()
 assert "번호" in p.why_not(d_, d_["runs"][-1], d_["tasks"][-1]) or "number" in p.why_not(d_, d_["runs"][-1], d_["tasks"][-1])
 assert p.logs in p.log("..", "..").parents and p.logs in p.log("../../x", "y").parents
+# a press that is refused leaves ✗ with why on the run (and in its log), not "never ran" (475, 2026-12-16)
+try:
+    p.start("rx", "L", "me"); raise AssertionError("ran without a number")
+except HTTPException as e:
+    assert e.status_code == 409
+    no = e.detail
+st = state(doc, "rx", "L")
+assert st["state"] == "failed" and st["why"] == no and st["by"] == "me", st
+assert no in p.log("rx", "L").read_text()
+# room for two: a third press waits and starts by itself; a queued one whose task before it still runs is passed over
+assert pipeline.cap({}) == 5 and pipeline.cap({"settings": {"max_runs": "x"}}) == 5 and pipeline.cap({"settings": {"max_runs": -3}}) == 1
+(d / "w/c.sh").write_text("echo + >> c.txt; sleep 1.5; echo - >> c.txt\n"); (d / "w/z.sh").write_text("echo z$RUN >> c.txt\n")
+with doc.lock:
+    cur = doc.read(); cur["settings"] = {"max_runs": 2}
+    cur["runs"] = [{"id": f"c{n}", "run": str(20 + n)} for n in range(4)]
+    cur["tasks"] = [{"id": "C", "name": "C", "kind": "bash", "target": str(d / "w/c.sh")},
+                    {"id": "Z", "name": "Z", "kind": "bash", "after": "C", "target": str(d / "w/z.sh")}]
+    doc.write(cur, replaces=doc.read())
+assert [p.start(f"c{n}", "C", "t")["state"] for n in range(4)] == ["running", "running", "queued", "queued"]
+assert p.queue(["c3", "c0"], "Z", "t") == {"queued": 2}
+for n in range(4):
+    until(doc, f"c{n}", "C", ("ok",), 60)
+until(doc, "c3", "Z", ("ok",), 60); until(doc, "c0", "Z", ("ok",), 60)
+now = most = 0
+for x in (d / "w/c.txt").read_text().split():
+    now += {"+": 1, "-": -1}.get(x, 0); most = max(most, now)
+assert most == 2, (d / "w/c.txt").read_text()
+# two that wait on each other, both queued: refused, not waited for for ever
+with doc.lock:
+    cur = doc.read(); cur["runs"][1]["pipe"] = {}; cur["tasks"][0]["after"] = "Z"
+    doc.write(cur, replaces=doc.read())
+p.queue(["c1"], "C", "t"); p.queue(["c1"], "Z", "t")
+until(doc, "c1", "C", ("failed",), 60); until(doc, "c1", "Z", ("failed",), 60)
+with doc.lock:
+    cur = doc.read(); cur["runs"][0]["id"] = "r1"
+    doc.write(cur, replaces=doc.read())
+# how far a running task is: the last line that says so; one without a total, or not running, is left out
+with doc.lock:
+    cur = doc.read(); cur["runs"][0]["pipe"] = {"M": {"state": "running"}, "T": {"state": "running"}, "N": {"state": "running"}, "D": {"state": "ok"}}
+    doc.write(cur, replaces=doc.read())
+i1 = "[X] \x1b[0;32minfo> \x1b[0m"
+for tid, text in {"M": f"{i1}New merged event! at merged buffer: 9 (5), event 100/2100\n{i1}New merged event! at merged buffer: 99 (5), event 800/2100\n{i1}Execute Event 799\n",
+                  "T": f"{i1}Execute Event 99 (100/400)\n", "N": f"{i1}New merged event! at merged buffer: 9 (5)\n{i1}Execute Event 99\n",
+                  "D": f"{i1}Execute Event 99 (100/400)\n"}.items():
+    p.log("r1", tid).parent.mkdir(parents=True, exist_ok=True); p.log("r1", tid).write_text(text)
+assert p.progress().get("r1") == {"M": 38, "T": 25}, p.progress()
 print("ok")
