@@ -7,9 +7,10 @@ import Select from 'lilak-ui/components/Select.jsx'
 import './strings.js'
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { tr } from 'lilak-ui/i18n.jsx'
-import { PORTAL_BASE, authHeaders, projectKey, registerType, useColumnWidths, RackTable, RackRow } from 'racklist'
+import { PORTAL_BASE, authHeaders, projectKey, registerType, useColumnWidths, RackTable, RackRow, IconButton } from 'racklist'
 import { FORMATS } from './def.jsx'
 import './tabs.css'
+import { RackX, Ico } from 'racklist/iconbutton.jsx'
 
 export function RegisterTab({ api }) {
   const [text, setText] = useState('')
@@ -47,7 +48,7 @@ export function RegisterTab({ api }) {
         </Select>
         <button type="button" className="rl-btn" onClick={() => pick.current?.click()}>{tr('pa_reg_file')}</button>
         <input ref={pick} type="file" hidden onChange={(e) => { setFile(e.target.files?.[0] || null); e.target.value = '' }} />
-        {file && <span className="rl-hint">{file.name} <button type="button" className="rl-x" onClick={() => setFile(null)}>×</button></span>}
+        {file && <span className="rl-hint">{file.name} <RackX onClick={() => setFile(null)} /></span>}
       </div>
       {!file && <textarea className="pa-text" value={text} onChange={(e) => setText(e.target.value)}
         placeholder={tr('pa_reg_text')} spellCheck={false} />}
@@ -160,7 +161,7 @@ export function ParTable({ id, full }) {
         <RackTable cols={cols} onDrag={drag('')}>
           {visible.slice(0, upto).map((r, i) => (r.head ? (
             <RackRow key={`h${i}`} cols={cols} className="pa-grp" onClick={() => fold(r.head)}
-              cell={{ line: '', path: <span style={{ paddingLeft: r.depth * 14 }}>{shut.has(r.head) ? '▸' : '▾'} {r.head} <i className="rl-dim">{r.n}</i></span> }} />
+              cell={{ line: '', path: <span style={{ paddingLeft: r.depth * 14 }}><Ico name={shut.has(r.head) ? 'caret-right' : 'caret-down'} />{' '}{r.head} <i className="rl-dim">{r.n}</i></span> }} />
           ) : (
             <RackRow key={r.line + r.path} cols={cols} mark={k} tone={TONE}
               cell={{ line: r.line, path: r.path, value: r.value ?? '', unit: r.unit || '', range: r.range || '', comment: r.comment || '' }} />
@@ -184,11 +185,9 @@ const TABLED = ['lilak-par', 'get-xcfg']
 export function tableButton(f, setF, ctx) {
   if (!f.id || !TABLED.includes(f.format) || !ctx?.openTab) return null
   return (
-    <button type="button" className="rl-btn" onClick={() => ctx.openTab({
+    <IconButton icon="table" title={tr('pa_tbl_tab')} onClick={() => ctx.openTab({
       id: `table:${f.id}`, kind: 'view', view: 'table', who: f.id,
-      label: `${tr('pa_f_table')} · ${f.title || String(f.value_hash || '').slice(0, 8)}` })}>
-      {tr('pa_tbl_tab')}
-    </button>
+      label: `${tr('pa_f_table')} · ${f.title || String(f.value_hash || '').slice(0, 8)}` })} />
   )
 }
 

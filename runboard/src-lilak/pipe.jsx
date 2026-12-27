@@ -7,8 +7,9 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { tr } from 'lilak-ui/i18n.jsx'
-import { PORTAL_BASE, RackField, authHeaders, isManager, linkProject, openInService } from 'racklist'
+import { PORTAL_BASE, RackField, SettingCard, authHeaders, isManager, linkProject, openInService } from 'racklist'
 import { fits } from './src.jsx'
+import { Ico } from 'racklist/iconbutton.jsx'
 
 const ask = async (url, body) => {
   const r = await fetch(url, body === undefined ? { headers: authHeaders() }
@@ -30,7 +31,7 @@ const look = () => call('pipeline/progress').then((j) => { far = j; seers.forEac
 const useFar = (run, task) => useSyncExternalStore((f) => { seers.add(f); return () => seers.delete(f) }, () => far[run]?.[task])
 const watch = (key, on, reload) => {
   if (on) busy.add(key); else busy.delete(key)
-  if (busy.size && !poll) { look(); poll = setInterval(() => { reload?.(); look() }, 3000) }
+  if (busy.size && !poll) { look(); poll = setInterval(() => { if (!document.hidden) { reload?.(); look() } }, 3000) }
   if (!busy.size && poll) { clearInterval(poll); poll = null }
 }
 
@@ -45,6 +46,28 @@ async function openRaw(r, t) {
   try { indexAt = JSON.parse(localStorage.getItem('scope-prefs') || '{}').indexAt || indexAt } catch { /* its default */ }
   await ask(`/pp/scope/${project}/api/open`, { paths, rootBranch: null, indexAt })
   openInService('scope', project, `run ${r.run}`)
+}
+
+export const inFlow = (t) => (t?.kind || 'lilak') === 'lilak' && /\.mac$/.test(String(t?.target || '').trim())
+/** The task's LILAK file in lilak flow, its board open (the key is lilak flow's own, toss.jsx BOARD_NEXT).
+ *  `run`: the number the file's path is filled with, from a run's editor. */
+export function FlowLink({ t, run = '', say }) {
+  const [bad, setBad] = useState('')
+  if (!t?.id || !inFlow(t)) return null
+  const go = async (e) => {
+    e.stopPropagation()
+    setBad('')
+    try {
+      const { id, project } = await call(`pipeline/flow?task=${encodeURIComponent(t.id)}&run=${encodeURIComponent(run)}`)
+      if (!project) throw new Error(tr('rb_flow_noset'))
+      try { sessionStorage.setItem('lilak_flow.board_next', id) } catch { /* the file opens without its board */ }
+      openInService('lilak_flow', project, id)
+    } catch (err) { setBad(err.message); say?.(`${t.name}: ${err.message}`) }
+  }
+  return (
+    <button type="button" className="rb-head" disabled={!isManager()} title={bad || tr(isManager() ? 'rb_flow_open' : 'rb_flow_manager')} onClick={go}>
+      {bad ? <><Ico name="warning" />{' '}</> : ''}flow</button>
+  )
 }
 
 /** Why a task cannot run for this run yet, as far as the page can tell ('' = it may). */
@@ -111,7 +134,7 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
     return (
       <span className="rb-chip">
         <button type="button" className={refused ? 'bad' : ''} disabled={sending} title={refused || tr('rb_pipe_scope')} onClick={open}>
-          {sending ? '… ' : refused ? '⚠ ' : ''}scope</button>
+          {sending ? '… ' : refused ? <><Ico name="warning" />{' '}</> : ''}scope</button>
       </span>
     )
   }
@@ -131,13 +154,13 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
     run = (
       <button type="button" className={at == null ? 'run' : 'run far'} style={at == null ? undefined : { '--far': `${at}%` }} disabled={!isManager() || st.stopping}
         title={st.state === 'queued' ? tr('rb_pipe_unqueue') : tr('rb_pipe_stop')} onClick={send('pipeline/stop')}>
-        {st.state === 'queued' ? tr('rb_pipe_queued') : at == null ? tr('rb_pipe_running') : `${at}%`} ■</button>)
+        {st.state === 'queued' ? tr('rb_pipe_queued') : at == null ? tr('rb_pipe_running') : `${at}%`} <Ico name="stop" weight="fill" /></button>)
   } else if (RAN.has(st.state)) {
     run = (
       <button type="button" className={armed ? 'arm' : st.state === 'ok' ? 'ok' : 'bad'} disabled={!!why}
         title={why || (armed ? tr('rb_pipe_again_sure') : `${st.state === 'ok' ? '✓' : failWhy(st)} · ${tr('rb_pipe_again')}`)}
         onClick={armed ? send('pipeline/run') : (e) => { hush(e); setArmed(true) }}>
-        {armed ? tr('rb_pipe_again_q') : `${st.state === 'ok' ? '✓' : '✗'} ${tr('rb_pipe_btn_run')}`}</button>)
+        {armed ? tr('rb_pipe_again_q') : <><Ico name={st.state === 'ok' ? 'check' : 'x'} /> {tr('rb_pipe_btn_run')}</>}</button>)
   } else {
     run = (
       <button type="button" disabled={!!why} title={why || tr('rb_pipe_run')} onClick={send('pipeline/run')}>
@@ -182,7 +205,7 @@ export function PipeHead({ i, h }) {
   return (
     <button type="button" className={`rb-head${armed ? ' arm' : ''}`} onClick={go} disabled={!picked.length}
       title={!picked.length ? tr('rb_pipe_pick') : armed ? tr('rb_pipe_again_n', ran, picked.length) : tr('rb_pipe_run_picked', picked.length)}>
-      {armed ? tr('rb_pipe_again_q') : '▶'}</button>
+      {armed ? tr('rb_pipe_again_q') : <Ico name="play" weight="fill" />}</button>
   )
 }
 
@@ -193,15 +216,16 @@ export function RunSettings({ api }) {
   const [v, setV] = useState(now)
   useEffect(() => setV(now), [now])
   const n = Math.floor(Number(v))
-  const put = () => { if (n >= 1 && String(n) !== now) api.commit({ settings: { ...set, max_runs: n } }, `${tr('rb_set_max')} ${n}`); else setV(now) }
+  const ok = n >= 1 && String(n) !== now
+  const put = () => api.commit({ settings: { ...set, max_runs: n } }, `${tr('rb_set_max')} ${n}`)
   return (
-    <div className="rl-rec">
+    <SettingCard icon="play" title={tr('rb_set_run')} dirty={ok} onSave={put}>
       <RackField label={tr('rb_set_max')}>
         <input type="number" className="rl-in" min="1" step="1" style={{ width: 70 }} value={v} aria-label={tr('rb_set_max')}
-          onChange={(e) => setV(e.target.value)} onBlur={put} onKeyDown={(e) => { if (e.key === 'Enter') put() }} />
+          onChange={(e) => setV(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && ok) put() }} />
         <span className="rl-hint">{tr('rb_set_max_hint')}</span>
       </RackField>
-    </div>
+    </SettingCard>
   )
 }
 
@@ -240,7 +264,7 @@ export function PipeInfo({ rec: form, ctx }) {
         ].filter(([, v]) => v !== '' && v != null)
         return (
           <section key={t.id}>
-            <h4>{t.name} <PipeCell r={rec} ctx={ctx} i={i} inInfo /></h4>
+            <h4>{t.name} <PipeCell r={rec} ctx={ctx} i={i} inInfo /> <FlowLink t={t} run={num} say={ctx.say} /></h4>
             <dl>{rows.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{String(v)}</dd></div>)}</dl>
           </section>
         )
@@ -283,7 +307,7 @@ export function LogView({ tab, live = true }) {
     const get = () => call(`pipeline/log?run=${encodeURIComponent(tab.run)}&task=${encodeURIComponent(tab.task)}`)
       .then((j) => on && setText(j.text || tr('rb_pipe_nolog'))).catch((e) => on && setText(e.message))
     get()
-    const t = live ? setInterval(get, 3000) : null
+    const t = live ? setInterval(() => document.hidden || get(), 3000) : null
     return () => { on = false; clearInterval(t) }
   }, [tab.run, tab.task, live])
   const seen = (e) => { const b = e.currentTarget; end.current = b.scrollHeight - b.scrollTop - b.clientHeight < 20 }

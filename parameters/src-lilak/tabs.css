@@ -2,7 +2,7 @@
 .pa-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .pa-in { font: inherit; padding: 4px 8px; border: 1px solid var(--rk-line); background: transparent; color: var(--rk-ink); min-width: 0; }
 .pa-grow { flex: 1 1 220px; }
-.pa-text { font-family: var(--font-mono); font-size: var(--fs-small); min-height: 260px; padding: 8px;
+.pa-text { font-family: var(--font-mono); font-size: var(--rk-fs-sub); min-height: 260px; padding: 8px;
   border: 1px solid var(--rk-line); background: transparent; color: var(--rk-ink); resize: vertical; }
 .pa-same { color: var(--rk-ink); }
 /* The editor scrolls as a whole; the table keeps its own height and scrolls inside. */
@@ -15,7 +15,7 @@
 .pa-sheet > .pa-row { gap: 0; border-bottom: 1px solid var(--rk-line); }
 .pa-sheet > .pa-row .pa-in { border: 0; padding: 3px 8px; }
 .pa-sheet > .pa-row .rl-hint { padding: 0 8px; }
-.pa-sheet .rl-c { padding: 0 4px; font-size: var(--fs-small); }
+.pa-sheet .rl-c { padding: 0 4px; font-size: var(--rk-fs-sub); }
 .pa-sheet .rl-row > * + * { border-left: 1px solid var(--rk-line); }
 .pa-more { padding: 4px 8px; color: var(--rk-dim); }
 .pa-grp { cursor: pointer; background: var(--rk-hover); font-weight: 600; }

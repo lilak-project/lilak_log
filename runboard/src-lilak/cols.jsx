@@ -10,6 +10,7 @@ import { tr } from 'lilak-ui/i18n.jsx'
 import Select from 'lilak-ui/components/Select.jsx'
 import { typeOf } from 'racklist'
 import { fits } from './src.jsx'
+import { Ico } from 'racklist/iconbutton.jsx'
 
 export const TYPES = ['text', 'number', 'select', 'check', 'date', 'longtext']
 export const colList = (doc) => (doc?.columns || []).filter((c) => c?.id && String(c.name || '').trim())
@@ -90,7 +91,7 @@ function ColHead({ i, h }) {
   return (
     <>
       <button type="button" className="rb-head" onClick={open} disabled={!picked.length}
-        title={picked.length ? tr('rb_col_set_picked', c.name, picked.length) : tr('rb_pipe_pick')}>✎</button>
+        title={picked.length ? tr('rb_col_set_picked', c.name, picked.length) : tr('rb_pipe_pick')}><Ico name="edit" /></button>
       {at && (
         <div className="rb-colset" style={at} onClick={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()}
           onKeyDown={(e) => { if (e.key === 'Escape') setAt(null); if (e.key === 'Enter' && f.type !== 'longtext') apply() }}>

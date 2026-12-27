@@ -4,12 +4,12 @@
   border: 1px solid var(--rk-edge); border-radius: 3px; background: var(--rk-panel); color: var(--rk-ink); cursor: pointer;
 }
 .rb-chip { display: inline-flex; gap: 2px; padding: 0; border: 0; background: none; }
-.rb-log { margin: 0; padding: 8px 10px; font: var(--fs-sm, 12px)/1.45 var(--font-mono); white-space: pre-wrap;
+.rb-log { margin: 0; padding: 8px 10px; font: var(--rk-fs-sub)/1.45 var(--font-mono); white-space: pre-wrap;
   overflow: auto; height: 100%; box-sizing: border-box; color: var(--rk-ink); background: var(--rk-panel); }
 /* A task's column: [run] [view] [info], each with its own edge; run wears what happened (✓ ok, ✗ bad, ■ running, again?). */
 .rb-chip > button:disabled { color: var(--rk-mute); cursor: default; }
 .rb-chip > button.ok { color: #15803d; }
-.rb-chip > button.bad { color: #b91c1c; }
+.rb-chip > button.bad { color: var(--rk-danger); }
 .rb-chip > button.run { color: #b45309; }
 /* run is as wide as its widest word (running ■), so view and info stay where they are whatever it says. */
 .rb-chip > button:first-child:not(:only-child) { min-width: 76px; }
@@ -20,7 +20,8 @@
   border: 1px solid var(--rk-edge); border-radius: 3px; background: var(--rk-panel); color: var(--rk-ink); }
 /* A notch under the row (26px), so the edge is not cut off at top or bottom. */
 .rb-chip > button, .rb-head { box-sizing: border-box; height: calc(var(--rk-row) - 6px); line-height: calc(var(--rk-row) - 8px);
-  font-size: calc(var(--rk-fs) - 1px); vertical-align: middle; }
+  font-size: var(--rk-fs); vertical-align: middle; }
+.rb-head { height: var(--rk-ctl); line-height: calc(var(--rk-ctl) - 2px); }      /* the head is a bar: as a bar's button */
 .rb-head:disabled { color: var(--rk-mute); cursor: default; }
 /* Buttons look pressable: the pointer over one darkens it and draws its edge, as RACK's .rl-btn does. */
 .rb-chip > button:hover:not(:disabled), .rb-head:hover:not(:disabled) { background: var(--rk-gut); border-color: var(--rk-ink); }
@@ -31,7 +32,7 @@
 .rb-info h4 { margin: 0 0 4px; display: flex; gap: 8px; align-items: center; font-size: var(--rk-fs); }
 /* What the editor shows but no one types: the DAQ's files, who wrote the run. */
 .rb-ro { margin: 0; font: inherit; font-size: var(--rk-fs); color: var(--rk-dim); white-space: pre-wrap; word-break: break-all; }
-pre.rb-ro { font-family: var(--font-mono); font-size: var(--fs-sm, 12px); }
+pre.rb-ro { font-family: var(--font-mono); font-size: var(--rk-fs-sub); }
 .rb-info dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 1px 10px; font-size: var(--rk-fs); }
 .rb-info dl > div { display: contents; }
 .rb-info dt { color: var(--rk-mute); }
@@ -45,7 +46,7 @@ pre.rb-ro { font-family: var(--font-mono); font-size: var(--fs-sm, 12px); }
 /* The kit's checkbox (lilak_ui theme/controls.css) in purple, so it is not taken for the row's own pick box. */
 .rb-xchk { --check-on: #7c3aed; --check-edge: #7c3aed; }
 .rb-xsel { box-sizing: border-box; height: calc(var(--rk-row) - 6px); min-height: 0; padding: 0 4px; width: 100%;
-  font-size: calc(var(--rk-fs) - 1px); line-height: 1; vertical-align: middle; }
+  font-size: var(--rk-fs); line-height: 1; vertical-align: middle; }
 /* The sources a task or a column is for (src.jsx): a line each, and the buttons that add the others. */
 .rb-srcs { display: grid; gap: 4px; }
 .rb-srcs > div { display: flex; gap: 8px; align-items: center; }

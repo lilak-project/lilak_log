@@ -121,4 +121,4 @@ def table(id: str, _: dict = Depends(signed_in)) -> dict:
 
 
 # Must stay last: the catch-all would shadow /api/*.
-mount_spa(app, DIST, name="parameters")
+mount_spa(app, DIST, name="parameters", idle=True)

@@ -51,6 +51,13 @@ assert on(["ganil_daq"]) == [True, False, False] and on(["ganil_daq", "nptool_ru
 assert on([]) == [False] * 3 and on("") == on(None) == [True] * 3 and on("ganil_daq") == [True, False, False]
 # 'none', as it was once stored: for no run, one without a source either
 assert not any(pipeline.fits({"source": "none"}, r) for r in ({}, {"source": "ganil_daq"}, {"source": "manual"}))
+# flow_id: a LILAK file as lilak_flow names it, through a link too; nothing else, nothing outside the LILAK folder
+(d / "lilak/m").mkdir(parents=True); (d / "lilak/m/a_0010.mac").write_text("x"); (d / "out.mac").write_text("x"); (d / "ln").symlink_to(d / "lilak")
+pipeline.LILAK_PATH = d / "lilak"
+for t in ("m/a_{run:04d}.mac", str(d / "lilak/m/a_0010.mac"), str(d / "ln/m/a_0010.mac")):
+    assert pipeline.flow_id({"kind": "lilak", "target": t}, "10") == "lilak:m/a_0010.mac", t
+for t, code in (({"target": "m/none.mac"}, 404), ({"target": str(d / "out.mac")}, 409), ({"target": str(d / "a.sh")}, 400), ({"kind": "root", "target": "m/a_0010.mac"}, 400)):
+    refused(lambda: pipeline.flow_id(t, "10"), code)
 p.start("q", "a", "t")
 for _ in range(50):
     if pipe("q").get("a", {}).get("state") in ("ok", "failed"):

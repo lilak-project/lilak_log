@@ -26,7 +26,7 @@ from pathlib import Path
 from fastapi import Body, Depends, FastAPI, HTTPException
 
 from lilak_portal_auth import is_manager, manager, say, signed_in
-from pipeline import Pipeline, fits, raw
+from pipeline import Pipeline, fits, flow_id, raw
 from rackstore.store import Document, mount_spa, mount_uploads
 
 DATA = Path(os.environ.get("RUNBOARD_DATA_DIR", "./data"))
@@ -276,6 +276,16 @@ def pipeline_raw(run: str, task: str, _: dict = Depends(signed_in)) -> dict:
     if t.get("kind") != "scope" or not fits(t, r):
         raise HTTPException(400, "not a scope task of this run")
     return {"paths": raw(t, str(r.get("run") or "")), "project": _set().get("scope") or ""}
+
+
+@app.get("/api/pipeline/flow")
+def pipeline_flow(task: str, run: str = "", _: dict = Depends(signed_in)) -> dict:
+    """The task's LILAK file as lilak_flow knows it (`run`: the number its path is filled with), and the
+    set's lilak_flow project to open it in."""
+    t = next((x for x in DOC.read().get("tasks") or [] if isinstance(x, dict) and x.get("id") == task), None)
+    if t is None:
+        raise HTTPException(404, say("그런 작업이 없습니다.", "No such task."))
+    return {"id": flow_id(t, run), "project": _set().get("lilak_flow") or ""}
 
 
 @app.get("/api/pipeline/progress")

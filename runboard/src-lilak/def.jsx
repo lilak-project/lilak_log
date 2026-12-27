@@ -7,7 +7,7 @@
 import './strings.js'
 import { tr } from 'lilak-ui/i18n.jsx'
 import { portalUser } from 'racklist'
-import { PipeCell, PipeHead, PipeInfo, PipeLogs, taskAt } from './pipe.jsx'
+import { FlowLink, inFlow, PipeCell, PipeHead, PipeInfo, PipeLogs, taskAt } from './pipe.jsx'
 import { ColumnValues, TYPES, userCols, xType } from './cols.jsx'
 import { first, fromOptions, onTab, sourcesType, srcAt, srcKey, srcList, srcOptions } from './src.jsx'
 
@@ -120,6 +120,11 @@ const def = {
           options: [['lilak', 'LILAK'], ['root', 'ROOT'], ['python', 'python'], ['bash', 'bash'], ['scope', tr('rb_t_scope')]], hint: tr('rb_t_kind_hint') },
         { k: 'target', label: tr('rb_t_target'), type: 'text', mono: true, width: 560, col: { w: 320, min: 120 },
           hint: tr('rb_t_target_hint') },
+        // The file in lilak flow: a button in the row, and under the file in the editor (as the document has the task).
+        { k: 'flow', label: 'lilak flow', store: false, clone: false, search: false, bulk: false, col: { w: 76, min: 50 },
+          cell: (t, c) => <FlowLink t={t} say={c.say} />,
+          when: (t, { draft }) => !draft && inFlow(t),
+          edit: ({ rec, ctx }) => <FlowLink t={ctx.doc?.tasks?.find((t) => t.id === rec?.id)} say={ctx.say} /> },
         { k: 'input', label: tr('rb_t_input'), type: 'text', mono: true, width: 560, hint: tr('rb_t_input_hint') },
         { k: 'output', label: tr('rb_t_output'), type: 'text', mono: true, width: 560, col: { w: 220, min: 80, drop: 1000 },
           tone: 'dim', hint: tr('rb_t_output_hint') },

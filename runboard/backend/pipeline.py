@@ -56,6 +56,7 @@ GLOB = re.compile(r"[A-Za-z0-9_./+~*?\[\]-]+")    # an input or output: a path o
 # Never handed to a task: the portal's keys and anything that looks like a secret (lilak_flow's run_env).
 SECRET_RX = re.compile(r"^PORTAL_|KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
 DATA_ROOT = os.environ.get("PORTAL_DATA_ROOT") or ""
+CONTENT_ROOT = os.environ.get("PORTAL_CONTENT_ROOT") or ""      # the projects, when they are kept elsewhere
 SHELL = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash"
 WHY = "runboard pipeline: a task's file, input and output"
 _procs: dict = {}                                 # (run id, task id) -> Popen, while it runs
@@ -130,7 +131,7 @@ def paths(task: dict, run: str) -> dict:
     p = Path(f).expanduser()
     if not p.is_absolute():
         p = LILAK_PATH / p
-    if DATA_ROOT and _under(p, DATA_ROOT):
+    if any(r and _under(p, r) for r in (DATA_ROOT, CONTENT_ROOT)):
         raise HTTPException(400, say(f"작업 파일은 포털 데이터 폴더 밖에 둡니다: {p}",
                                      f"A task's file lives outside the portal's data folder: {p}"))
 
@@ -142,6 +143,20 @@ def paths(task: dict, run: str) -> dict:
             raise HTTPException(400, say(f"입력·출력 경로가 올바르지 않습니다: {s!r}", f"Not a usable input or output path: {s!r}"))
         return p.parent / s
     return {"file": p, "dir": p.parent, "input": at(task.get("input")), "output": at(task.get("output"))}
+
+
+def flow_id(task: dict, run: str) -> str:
+    """The task's parameter file as lilak_flow names it (`lilak:<path in the LILAK folder>`)."""
+    p = paths(task, run)["file"]
+    if (task.get("kind") or "lilak") != "lilak" or p.suffix != ".mac":
+        raise HTTPException(400, say("LILAK 파라미터 파일(.mac)이 아닙니다.", "Not a LILAK parameter file (.mac)."))
+    if not p.is_file():
+        raise HTTPException(404, say(f"작업 파일이 없습니다: {p}", f"No such task file: {p}"))
+    real, top = Path(os.path.realpath(p)), Path(os.path.realpath(LILAK_PATH))
+    if top not in real.parents:
+        raise HTTPException(409, say(f"lilak flow는 LILAK 폴더({top}) 안의 파일만 엽니다: {real}",
+                                     f"lilak flow opens files in the LILAK folder ({top}) only: {real}"))
+    return f"lilak:{real.relative_to(top).as_posix()}"
 
 
 def line(task: dict, p: Path) -> str:
