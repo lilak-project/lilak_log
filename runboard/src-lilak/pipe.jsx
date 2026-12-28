@@ -7,7 +7,7 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { tr } from 'lilak-ui/i18n.jsx'
-import { PORTAL_BASE, RackField, SettingCard, authHeaders, isManager, linkProject, openInService } from 'racklist'
+import { PORTAL_BASE, RackField, RackSwitch, SettingCard, authHeaders, isManager, linkProject, openInService } from 'racklist'
 import { elsewhere, first, fits } from './src.jsx'
 import { Ico } from 'racklist/iconbutton.jsx'
 
@@ -111,19 +111,22 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
   const t = taskAt(ctx.doc, i)
   const st = (t && r.pipe?.[t.id]) || {}
   const live = st.state === 'running' || st.state === 'queued'
+  // A press on the other server's task is asked of it (backend Pipeline.ask): waiting for its answer, or refused.
+  const want = (t && r.pipe?.[`ask:${t.id}`]) || {}
+  const asked = want.do && !want.no
   const key = `${inInfo ? 'info:' : ''}${r.id}:${i}`
-  useEffect(() => { watch(key, live, ctx.reload); return () => watch(key, false) }, [key, live])  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { watch(key, live || !!asked, ctx.reload); return () => watch(key, false) }, [key, live, asked])  // eslint-disable-line react-hooks/exhaustive-deps
   const pct = useFar(r.id, t?.id)
   const [armed, setArmed] = useArm()
   // The press is answered on the button itself: … while it is sent, ⚠ when refused (the title
   // says why, as does the footer) until the next press or the state changes.
   const [sending, setSending] = useState(false)
   const [refused, setRefused] = useState('')
-  useEffect(() => setRefused(''), [st.state])
+  useEffect(() => setRefused(want.no || ''), [st.state, want.no, want.at])
   if (!t || !fits(r, t)) return null
   const tasks = chain(ctx.doc?.tasks)
   const hush = (e) => e.stopPropagation()
-  const there = elsewhere(t)                         // the other server's to run: its state is shown, not touched
+  const there = elsewhere(t)                         // the other server's to run
   if (t.kind === 'scope') {
     const open = async (e) => {
       hush(e)
@@ -148,14 +151,18 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
     catch (err) { setRefused(err.message); ctx.say?.(`${r.run} · ${t.name}: ${err.message}`) }
     finally { setSending(false) }
   }
-  const why = (there && tr('rb_pipe_there', there)) || waiting(r, t, tasks) || (isManager() ? '' : tr('rb_pipe_manager'))
+  const why = waiting(r, t, tasks) || (isManager() ? '' : tr('rb_pipe_manager'))
   let run
-  if (live) {
+  if (asked && want.do === 'run') {
+    run = (
+      <button type="button" className="run" disabled={!isManager()} title={tr('rb_pipe_asked', want.to)} onClick={send('pipeline/stop')}>
+        {tr('rb_pipe_btn_asked')} <Ico name="stop" weight="fill" /></button>)
+  } else if (live) {
     const far = elsewhere(t, st)
     const at = st.state === 'running' ? pct : undefined
     run = (
-      <button type="button" className={at == null ? 'run' : 'run far'} style={at == null ? undefined : { '--far': `${at}%` }} disabled={!isManager() || st.stopping || !!far}
-        title={far ? tr('rb_pipe_there', far) : st.state === 'queued' ? tr('rb_pipe_unqueue') : tr('rb_pipe_stop')} onClick={send('pipeline/stop')}>
+      <button type="button" className={at == null ? 'run' : 'run far'} style={at == null ? undefined : { '--far': `${at}%` }} disabled={!isManager() || !!st.stopping || !!asked}
+        title={asked ? tr('rb_pipe_asked_stop', want.to) : far ? tr('rb_pipe_stop_there', far) : st.state === 'queued' ? tr('rb_pipe_unqueue') : tr('rb_pipe_stop')} onClick={send('pipeline/stop')}>
         {st.state === 'queued' ? tr('rb_pipe_queued') : at == null ? tr('rb_pipe_running') : `${at}%`} <Ico name="stop" weight="fill" /></button>)
   } else if (RAN.has(st.state)) {
     run = (
@@ -165,13 +172,13 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
         {armed ? tr('rb_pipe_again_q') : <><Ico name={st.state === 'ok' ? 'check' : 'x'} /> {tr('rb_pipe_btn_run')}</>}</button>)
   } else {
     run = (
-      <button type="button" disabled={!!why} title={why || tr('rb_pipe_run')} onClick={send('pipeline/run')}>
+      <button type="button" disabled={!!why} title={why || (there ? tr('rb_pipe_run_there', there) : tr('rb_pipe_run'))} onClick={send('pipeline/run')}>
         ▶ {tr('rb_pipe_btn_run')}</button>)
   }
   if (sending) run = <button type="button" disabled>… {tr('rb_pipe_btn_run')}</button>
-  else if (refused) {
+  else if (refused && !live && !asked) {
     run = (
-      <button type="button" className="bad" title={`${refused} · ${tr('rb_pipe_run')}`} onClick={send('pipeline/run')}>
+      <button type="button" className="bad" title={`${refused} · ${there ? tr('rb_pipe_run_there', there) : tr('rb_pipe_run')}`} onClick={send('pipeline/run')}>
         ⚠ {tr('rb_pipe_btn_run')}</button>)
   }
   const made = elsewhere(t, st)                      // its output is on that server's disk
@@ -193,7 +200,6 @@ export function PipeHead({ i, h }) {
   const t = taskAt(h.doc, i)
   if (!t || t.kind === 'scope' || !isManager()) return null
   const picked = h.picked()
-  const there = elsewhere(t)
   const ran = picked.filter((r) => RAN.has(r.pipe?.[t.id]?.state)).length
   const go = async (e) => {
     e.stopPropagation()
@@ -202,20 +208,40 @@ export function PipeHead({ i, h }) {
     setArmed(false)
     try {
       const j = await call('pipeline/queue', { runs: picked.map((r) => r.id), task: t.id })
-      h.say?.(tr('rb_pipe_queued_n', t.name, j.queued))
+      h.say?.(j.server ? tr('rb_pipe_asked_n', t.name, j.asked, j.server) : tr('rb_pipe_queued_n', t.name, j.queued))
       h.reload?.()
     } catch (err) { h.say?.(`${t.name}: ${err.message}`) }
   }
   return (
-    <button type="button" className={`rb-head${armed ? ' arm' : ''}`} onClick={go} disabled={!picked.length || !!there}
-      title={there ? tr('rb_pipe_there', there) : !picked.length ? tr('rb_pipe_pick') : armed ? tr('rb_pipe_again_n', ran, picked.length) : tr('rb_pipe_run_picked', picked.length)}>
+    <button type="button" className={`rb-head${armed ? ' arm' : ''}`} onClick={go} disabled={!picked.length}
+      title={!picked.length ? tr('rb_pipe_pick') : armed ? tr('rb_pipe_again_n', ran, picked.length) : tr('rb_pipe_run_picked', picked.length)}>
       {armed ? tr('rb_pipe_again_q') : <Ico name="play" weight="fill" />}</button>
   )
 }
 
 /** The settings tab's own part: how many tasks run at once, and how many Kubernetes jobs (backend pipeline.py cap). */
 export function RunSettings({ api }) {
-  return <><MaxCard api={api} k="max_runs" name="rb_set_max" />{first.k8s && <MaxCard api={api} k="max_k8s" name="rb_set_max_k8s" />}</>
+  return <><MaxCard api={api} k="max_runs" name="rb_set_max" />{first.k8s && <MaxCard api={api} k="max_k8s" name="rb_set_max_k8s" />}<AcceptCard /></>
+}
+/** Whose presses run here: the other servers of this board, each on or off. Kept on this server only (backend .accept.json). */
+function AcceptCard() {
+  const [s, setS] = useState(null)
+  const [bad, setBad] = useState('')
+  useEffect(() => { call('import/sources').then(setS).catch(() => {}) }, [])
+  if (!s?.others?.length) return null
+  const put = (server) => async (on) => {
+    setBad('')
+    try { setS({ ...s, ...(await call('pipeline/accept', { server, on })) }) } catch (e) { setBad(e.message) }
+  }
+  return (
+    <SettingCard icon="play" title={tr('rb_set_accept')} said={bad}>
+      {s.others.map((o) => (
+        <RackField key={o} label={tr('rb_set_accept_from', o)}>
+          <RackSwitch value={(s.accepts || []).includes(o)} onChange={put(o)} label={tr('rb_set_accept_from', o)} disabled={!isManager()} />
+          <span className="rl-hint">{tr('rb_set_accept_hint', o, s.server)}</span>
+        </RackField>))}
+    </SettingCard>
+  )
 }
 function MaxCard({ api, k, name }) {
   const set = api.doc.settings || {}
@@ -297,7 +323,8 @@ export function PipeLogs({ rec: form, ctx }) {
       {ran.map((t) => (
         <section key={t.id}>
           <h4>{t.name} <span className="rl-dim">{tr(`rb_st_${rec.pipe[t.id].state}`)}</span></h4>
-          <LogView tab={{ run: rec.id, task: t.id }} live={rec.pipe[t.id].state === 'running'} />
+          {elsewhere(t, rec.pipe[t.id]) ? <span className="rl-dim">{tr('rb_pipe_made_there', elsewhere(t, rec.pipe[t.id]))}</span>
+            : <LogView tab={{ run: rec.id, task: t.id }} live={rec.pipe[t.id].state === 'running'} />}
         </section>))}
     </div>
   )

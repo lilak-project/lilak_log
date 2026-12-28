@@ -69,6 +69,7 @@ DAQ = "ganil_daq_monitoring"
 FOLLOW = DATA / ".follow.json"          # {"ganil_daq": true}: read the DAQ by itself. A dot file: this server's, not synced
 FOLLOW_OLD = DATA / "follow.json"       # where it was, which a sync carried to the other server
 FOLLOW_S = 30
+ASK_S = 3                               # how often what the other server asks for is looked at
 END_S = 10                              # how often the runs that ended are looked at for tasks that start by themselves
 # What the DAQ owns on a row: written again on every import. The rest (date, time,
 # note, source) is filled only where the row has nothing, so a hand-written run keeps its words.
@@ -224,22 +225,35 @@ def _end_loop() -> None:
             print(f"runboard: tasks at a run's end: {type(e).__name__}: {e}", flush=True)
 
 
+def _ask_loop() -> None:
+    """What was pressed on the other server for this one (Pipeline.asked)."""
+    while True:
+        time.sleep(ASK_S)
+        try:
+            PIPE.asked()
+        except Exception as e:  # noqa: BLE001 -- the next round looks again
+            print(f"runboard: asked by the other server: {type(e).__name__}: {e}", flush=True)
+
+
 @app.on_event("startup")
 def _start() -> None:
     PIPE.lost()
     threading.Thread(target=_follow_loop, daemon=True).start()
     threading.Thread(target=_end_loop, daemon=True).start()
+    threading.Thread(target=_ask_loop, daemon=True).start()
 
 
 @app.get("/api/import/sources")
 def import_sources(_: dict = Depends(signed_in)) -> dict:
     """The board's sources, whether a run is of none of them (`rest`), what it may read runs from (the DAQ;
     nptool_runner's project) and whether it follows the DAQ. And this server's name, whether it has Kubernetes,
-    and whether tasks run on another one too (`shared`: the page reads what the sync brings)."""
+    whether tasks run on another one too (`shared`: the page reads what the sync brings), which others there
+    are, and whose presses it runs (`accepts`)."""
     have, doc = _sources(), DOC.read()
     keys = {s.get("from") or s.get("id") for s in have}
     return {"sources": have, "rest": any((r.get("source") or "manual") not in keys for r in doc.get("runs") or []),
             "server": PIPE.here, "k8s": k8s_ok(), "shared": any(PIPE.other(t) for t in doc.get("tasks") or []),
+            "others": PIPE.others(), "accepts": PIPE.accepts(),
             "ganil_daq": _in_set() and (ROOT / DAQ / ".port").is_file(), "follow": _following(),
             "nptool": _set().get("nptool_runner") or "" if _reads("nptool_runner") else ""}
 
@@ -265,8 +279,10 @@ def import_follow(body: dict = Body(...), _: dict = Depends(manager)) -> dict:
 
 @app.post("/api/pipeline/run")
 def pipeline_run(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
-    """Start task `task` for run record `run` (ids) — a manager's, it runs on this host."""
-    return PIPE.start(str(body.get("run") or ""), str(body.get("task") or ""), me.get("email") or me.get("username") or "", user=me.get("username") or "")
+    """Start task `task` for run record `run` (ids) — a manager's, it runs on this host; the other server's
+    is asked of it."""
+    run, task, who = str(body.get("run") or ""), str(body.get("task") or ""), me.get("email") or me.get("username") or ""
+    return PIPE.ask("run", [run], task, who) or PIPE.start(run, task, who, user=me.get("username") or "")
 
 
 @app.post("/api/pipeline/queue")
@@ -275,13 +291,21 @@ def pipeline_queue(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
     runs = body.get("runs") or []
     if not isinstance(runs, list):
         raise HTTPException(400, "runs is a list of run ids")
-    return PIPE.queue(runs, str(body.get("task") or ""), me.get("email") or me.get("username") or "", me.get("username") or "")
+    task, who = str(body.get("task") or ""), me.get("email") or me.get("username") or ""
+    return PIPE.ask("run", runs, task, who) or PIPE.queue(runs, task, who, me.get("username") or "")
 
 
 @app.post("/api/pipeline/stop")
 def pipeline_stop(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
     """End a running task (its whole process group)."""
-    return PIPE.stop(str(body.get("run") or ""), str(body.get("task") or ""), me.get("email") or me.get("username") or "")
+    run, task, who = str(body.get("run") or ""), str(body.get("task") or ""), me.get("email") or me.get("username") or ""
+    return PIPE.ask("stop", [run], task, who) or PIPE.stop(run, task, who)
+
+
+@app.post("/api/pipeline/accept")
+def pipeline_accept(body: dict = Body(...), _: dict = Depends(manager)) -> dict:
+    """Run here what a manager presses on `server`'s board, or no longer. Kept on this server only."""
+    return {"accepts": PIPE.accept(str(body.get("server") or ""), bool(body.get("on")))}
 
 
 @app.post("/api/pipeline/scan")

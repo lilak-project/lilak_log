@@ -31,6 +31,11 @@ started past that waits its turn.
 The board may be on two servers, its document synced both ways. A state says which server it is of (`server`),
 and a server touches only its own.
 
+A press on the other server's task is asked of that server through the same sync: pipe["ask:<task>"] = {do: run |
+stop, by, at, from, to}, beside the state so that neither overwrites the other. The server it is `to` takes it off
+and runs it as a press of its own, only when a manager there said it takes presses from that server (.accept.json,
+a dot file: not synced, so the other server cannot say it for itself). Else it answers with `no`: why.
+
 A run's state per task is kept on the run, `pipe: {task id: {state, at, end, exit, output}}`,
 state running | ok | failed. Only a manager starts a task (it runs on this host), and only in
 folders the portal approved for runboard (the account menu's Outside paths).
@@ -346,6 +351,15 @@ def _waits(d: dict, r: dict, t: dict) -> bool:
     return bool(t.get("after")) and (after is None or (r.get("pipe") or {}).get(after["id"], {}).get("state") != "ok")
 
 
+ASK = "ask:"
+ASK_S = 600     # an ask older than this is not run: the sync was down, and whoever pressed is no longer waiting for it
+
+
+def asks(pipe) -> dict:
+    """{task id: the ask} waiting for an answer."""
+    return {k[len(ASK):]: a for k, a in (pipe or {}).items() if k.startswith(ASK) and isinstance(a, dict) and not a.get("no")}
+
+
 def _limit(t: dict) -> float | None:
     """The task's time limit, in seconds."""
     try:
@@ -368,6 +382,7 @@ class Pipeline:
     def __init__(self, doc, data: Path, here: str = ""):
         self.doc, self.logs = doc, data / "pipeline"
         self.here = here or server_name(data)
+        self.takes = data / ".accept.json"        # [server]: whose presses are run here, not synced
         self.since = data / ".on_end.json"        # {task: when it was set to start by itself}, not synced
         self._following: set = set()              # (run id, task id): Kubernetes jobs a thread here looks after
         self._start = threading.RLock()           # one start at a time: "already running" and cap() hold
@@ -427,6 +442,8 @@ class Pipeline:
                 (r.get("pipe") or {}).pop(tid, None)
             else:
                 r.setdefault("pipe", {})[tid] = {"server": self.here, **st}
+            if ((r.get("pipe") or {}).get(ASK + tid) or {}).get("no"):      # an old refusal
+                del r["pipe"][ASK + tid]
             r["updatedAt"] = _now()
             return True
         return self._change(put)
@@ -748,7 +765,7 @@ class Pipeline:
                     continue
                 for t in d.get("tasks") or []:
                     have = (r.get("pipe") or {}).get(t.get("id"), {})
-                    if (have.get("state") in ("running", "failed") or not t.get("output")
+                    if (have.get("state") in ("running", "failed", "queued") or not t.get("output")
                             or t.get("kind") == "scope" or not fits(t, r) or self.other(t) or self.other(t, have)):
                         continue
                     try:
@@ -762,6 +779,128 @@ class Pipeline:
                         n += 1
             return n
         return self._change(put) or 0
+
+    # -- a press on the other server's task ------------------------------------
+    def accepts(self) -> list:
+        """The servers whose presses are run here."""
+        try:
+            got = json.loads(self.takes.read_text())
+            return [s for s in got if isinstance(s, str)] if isinstance(got, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def others(self) -> list:
+        """The other servers this board knows of: named by a task, a state or an ask."""
+        d = self.doc.read()
+        got = {t.get("server") for t in d.get("tasks") or [] if isinstance(t, dict)}
+        for r in d.get("runs") or []:
+            for st in ((r.get("pipe") or {}) if isinstance(r, dict) else {}).values():
+                got |= {st.get("server"), st.get("from")} if isinstance(st, dict) else set()
+        return sorted(s for s in got if s and isinstance(s, str) and s != self.here)
+
+    def accept(self, server: str, on: bool) -> list:
+        if on and server not in self.others():
+            raise HTTPException(400, say("그런 서버가 이 런보드에 없습니다.", "This board knows no such server."))
+        got = sorted({*self.accepts(), server} if on else {*self.accepts()} - {server})
+        self.takes.parent.mkdir(parents=True, exist_ok=True)
+        self.takes.write_text(json.dumps(got))
+        return got
+
+    def ask(self, do: str, rids: list, tid: str, who: str) -> dict | None:
+        """`do` (run, stop) asked of the server the task is on; None when that is this one, and the press is its own."""
+        no = []
+        def put(d):
+            n = 0
+            for rid in dict.fromkeys(str(x) for x in rids):
+                try:
+                    r, t = self._find(d, rid, tid)
+                except HTTPException as e:
+                    no.append(e)
+                    continue
+                pipe = r.get("pipe") or {}
+                st, had = pipe.get(tid) or {}, pipe.get(ASK + tid) or {}
+                live, waiting = st.get("state") in ("running", "queued"), bool(had) and not had.get("no")
+                if do == "stop" and waiting and had.get("do") == "run":      # not answered yet: taken back
+                    del pipe[ASK + tid]
+                    r["updatedAt"] = _now()
+                    n += 1
+                    continue
+                b = before(d, t)
+                if waiting or live != (do == "stop"):
+                    why = say("이미 요청했거나 상태가 바뀌었습니다.", "It is asked already, or its state has changed.")
+                elif do == "run" and (t.get("kind") == "scope" or not fits(t, r)):
+                    why = say("이 런의 소스에 붙은 작업이 아닙니다.", "This task is not for runs of this source.")
+                elif do == "run" and _waits(d, r, t) and not (b and (b["id"] in asks(pipe) or (pipe.get(b["id"]) or {}).get("state") in ("running", "queued"))):
+                    why = say(f"먼저 '{t.get('after')}'이(가) 끝나야 합니다.", f"'{t.get('after')}' has to finish first.")
+                else:
+                    r.setdefault("pipe", {})[ASK + tid] = {"do": do, "by": who, "at": _now(), "from": self.here, "to": self.other(t, st if live else None)}
+                    r["updatedAt"] = _now()
+                    n += 1
+                    continue
+                no.append(HTTPException(409, why))
+            return n
+        with self._start:
+            d = self.doc.read()
+            t = next((x for x in d.get("tasks") or [] if isinstance(x, dict) and x.get("id") == tid), None)
+            r = next((x for x in d.get("runs") or [] if isinstance(x, dict) and rids and x.get("id") == str(rids[0])), {}) if do == "stop" else {}
+            pipe = r.get("pipe") or {}
+            if not self.other(t, pipe.get(tid)) and tid not in asks(pipe):
+                return None
+            n = self._change(put)
+        if not n and no and len(rids) == 1:
+            raise no[0]
+        return {"asked": n or 0, "server": self.other(t)}
+
+    def _answer(self, rid: str, tid: str, no: str = "") -> None:
+        """The ask is taken off; or, not run, says why (until the next press, or until the task runs)."""
+        def put(d):
+            r = next((x for x in d.get("runs") or [] if isinstance(x, dict) and x.get("id") == rid), None)
+            pipe = (r or {}).get("pipe") or {}
+            if ASK + tid not in pipe:
+                return False
+            if no:
+                pipe[ASK + tid] = {**pipe[ASK + tid], "no": no}
+            else:
+                del pipe[ASK + tid]
+            r["updatedAt"] = _now()
+            return True
+        self._change(put)
+
+    def asked(self) -> None:
+        """What the other server asks of this one, done as a press here or refused; and what this one asked
+        and got no answer to, given up. Who pressed there is written on the run, but no username goes on a
+        Kubernetes job (k8s_cmd): the same name may be somebody else's here."""
+        with self._start:                              # a task and the one after it, asked at once, are queued in one go
+            d = self.doc.read()
+            for r in d.get("runs") or []:
+                for tid, a in asks(r.get("pipe") if isinstance(r, dict) else None).items():
+                    at = _when(a.get("at"))
+                    age = abs(time.time() - at.timestamp()) if at else ASK_S * 9
+                    if a.get("to") == self.here:
+                        t = next((x for x in d.get("tasks") or [] if isinstance(x, dict) and x.get("id") == tid), None)
+                        if a.get("from") not in self.accepts():
+                            no = say(f"{self.here}이(가) 아직 {a.get('from')}에서 누른 것을 받지 않습니다. {self.here} 런보드의 설정에서 매니저가 켭니다.",
+                                     f"{self.here} does not take presses from {a.get('from')} yet: a manager turns it on in the settings of {self.here}'s runboard.")
+                        elif age > ASK_S:
+                            no = say("요청이 너무 늦게 닿아 돌리지 않았습니다. 다시 누르세요.", "The request arrived too late and was not run. Press again.")
+                        elif t is None or a.get("do") == "run" and self.other(t):
+                            no = say("그 작업은 이제 이 서버의 것이 아닙니다.", "That task is not this server's any more.")
+                        else:
+                            no = ""
+                        self._answer(r["id"], tid, no)     # off before it is run: never run twice
+                        if no:
+                            continue
+                        who = f"{a.get('by') or '?'} ({a.get('from')})"
+                        try:
+                            if a.get("do") == "stop":
+                                self.stop(r["id"], tid, who)
+                            elif a.get("do") == "run":
+                                self.queue([r["id"]], tid, who)
+                        except HTTPException:
+                            pass                           # over, or running, meanwhile: its state says so
+                    elif a.get("from") == self.here and age > ASK_S + 60:
+                        self._answer(r["id"], tid, say(f"{a.get('to')}에서 답이 없습니다. 동기화나 그 서버의 런보드를 확인하세요.",
+                                                       f"No answer from {a.get('to')}: look at the sync, or that server's runboard."))
 
     def ended(self) -> None:
         """The tasks set to start by themselves when a run ends (`on_end`; the DAQ says it: daq.stopped, not
