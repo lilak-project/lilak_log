@@ -12,6 +12,9 @@ in its file, input and output are that number.
     after   the task that must have finished well first
     auto    run by itself as soon as `after` finished well (once per chain: a ring of autos stops)
     timeout minutes it may take; then it is stopped (empty: no limit)
+    server  the server it runs on, by name (server_name()); empty: whichever the board is open on
+    on_end  start by itself when a run ends (daq.stopped), for runs that ended after this was set; needs `server`
+    on      "k8s": a LILAK file as a Kubernetes job of `cpu` and `memory` (lilak flow's jobrun/lilak_k8s.py)
 
     source  the sources whose runs it is for, a list ([]: none; one name, or 'none', as once stored); empty: every run
 
@@ -22,7 +25,11 @@ A task runs in its own process group, so ■ (stop), a timeout and a restart rea
 The shell is a login shell because that is where ROOT's and LILAK's setup live on the hosts
 (thisroot.sh in .zprofile / .bash_profile); a portal started by launchd or systemd has none.
 
-At most `settings.max_runs` tasks run at once (5 unless set); one started past that waits its turn.
+At most `settings.max_runs` tasks run at once (5 unless set), and `settings.max_k8s` Kubernetes jobs; one
+started past that waits its turn.
+
+The board may be on two servers, its document synced both ways. A state says which server it is of (`server`),
+and a server touches only its own.
 
 A run's state per task is kept on the run, `pipe: {task id: {state, at, end, exit, output}}`,
 state running | ok | failed. Only a manager starts a task (it runs on this host), and only in
@@ -31,11 +38,15 @@ folders the portal approved for runboard (the account menu's Outside paths).
 import collections
 import copy
 import glob
+import json
 import os
 import re
 import shlex
+import shutil
 import signal
+import socket
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -51,7 +62,8 @@ LILAK_PATH = Path(os.environ.get("LILAK_PATH") or Path.home() / "Research" / "li
 SAFE = re.compile(r"[A-Za-z0-9_./+~-]+")         # a path that goes into a shell line and a C++ string
 # How far a LILAK run is, in its log: "Execute Event 99 (100/2100)" (an input tree) or
 # "New merged event! … event 100/2100" (raw CoBo files). A log without the total says nothing.
-STEP = re.compile(r"(?:Execute Event \d+ \(|New merged event!.*? event )(\d+)/(\d+)")
+# Or an rsync's (--info=progress2): "  1,234,567  45%  110.00MB/s    0:00:10".
+STEP = re.compile(r"(?:Execute Event \d+ \(|New merged event!.*? event )(\d+)/(\d+)|^[ \t]*[\d.,]+[KMGT]?[ \t]+(\d{1,3})%[ \t]+\S+/s", re.M)
 GLOB = re.compile(r"[A-Za-z0-9_./+~*?\[\]-]+")    # an input or output: a path or a glob, never run
 # Never handed to a task: the portal's keys and anything that looks like a secret (lilak_flow's run_env).
 SECRET_RX = re.compile(r"^PORTAL_|KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
@@ -59,6 +71,15 @@ DATA_ROOT = os.environ.get("PORTAL_DATA_ROOT") or ""
 CONTENT_ROOT = os.environ.get("PORTAL_CONTENT_ROOT") or ""      # the projects, when they are kept elsewhere
 SHELL = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash"
 WHY = "runboard pipeline: a task's file, input and output"
+# A lilak task may run as a Kubernetes job instead (task.on = "k8s"), only where the server sets LILAK_K8S_NAMESPACE:
+# lilak flow's own runner makes the job and follows it, its log on stdout. SIGINT deletes the job; SIGTERM (a
+# portal restart) leaves it going, and --attach finds it again.
+K8S_RUNNER = Path(__file__).resolve().parents[3] / "lilak_analysis" / "lilak_flow" / "jobrun" / "lilak_k8s.py"
+K8S_NS = os.environ.get("LILAK_K8S_NAMESPACE", "")
+K8S_JOB = re.compile(r"^\[k8s\] (?:job|attached to job) ([a-z0-9-]+) in ", re.M)
+K8S_END = re.compile(r"^\[k8s\] end (-?\d+)$", re.M)
+CPU, MEMORY = re.compile(r"\d{1,3}(\.\d{1,3})?|\d{1,6}m"), re.compile(r"\d{1,6}(Mi|Gi)")
+K8S_TRIES, K8S_WAIT = 5, 3                        # a follower that died is started again so often, after so many seconds
 _procs: dict = {}                                 # (run id, task id) -> Popen, while it runs
 
 
@@ -114,6 +135,101 @@ def number(run: str) -> int:
 def run_env(run: str) -> dict:
     """This process's environment without the secrets, and RUN."""
     return {**{k: v for k, v in os.environ.items() if not SECRET_RX.search(k)}, "RUN": run}
+
+
+def server_name(data: Path) -> str:
+    """This server, as a task's `server` names it: said by the environment, else its host name as it was the
+    first time (kept in the project's .server: a container's or a laptop's changes; a dot file is not synced)."""
+    said = (os.environ.get("RUNBOARD_SERVER") or os.environ.get("PORTAL_HOSTNAME") or "").strip()
+    if said:
+        return said
+    f = data / ".server"
+    try:
+        got = f.read_text(encoding="utf-8").strip()
+    except OSError:
+        got = ""
+    if not got:
+        got = socket.gethostname().split(".")[0] or "server"
+        data.mkdir(parents=True, exist_ok=True)
+        f.write_text(got + "\n", encoding="utf-8")
+    return got
+
+
+def k8s_ok() -> bool:
+    return bool(K8S_NS and shutil.which("kubectl") and K8S_RUNNER.is_file())
+
+
+def on_k8s(task: dict) -> bool:
+    return task.get("on") == "k8s" and (task.get("kind") or "lilak") == "lilak"
+
+
+def _tail(log: Path, n: int = 65536) -> str:
+    try:
+        with log.open("rb") as f:
+            f.seek(max(0, f.seek(0, 2) - n))
+            return f.read().decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def k8s_job(log: Path) -> str:
+    """The job's name, from the top of the log ('' before there is one)."""
+    try:
+        with log.open("rb") as f:
+            m = K8S_JOB.search(f.read(65536).decode(errors="replace"))
+    except OSError:
+        return ""
+    return m.group(1) if m else ""
+
+
+def k8s_end(log: Path) -> int | None:
+    """The job's exit code once it is over, else None."""
+    m = K8S_END.findall(_tail(log, 4000))
+    return int(m[-1]) if m else None
+
+
+def k8s_cmd(task: dict, p: dict, run: str, user: str) -> list:
+    """`user`: the username of who pressed ▶, from their login; none when nobody did (kubeboard shows a job's
+    log and command line to that person, so nothing else may ever stand there)."""
+    notes = {"user": user, "program": "LILAK", "input": p["input"], "output": p["output"], "job": task["id"]}
+    return [sys.executable, str(K8S_RUNNER), str(p["file"]), "run", "--env", f"RUN={run}",
+            "--cpu", str(task.get("cpu") or "1"), "--memory", str(task.get("memory") or "4Gi"),
+            "--label", "lilak/from=runboard", *[x for k, v in notes.items() if v for x in ("--note", f"lilak/{k}={v}")]]
+
+
+def _k8s_ours(pid, tid: str, log: Path) -> bool:
+    """Is `pid` still the follower of this task's job (as it was started, or attached again)?"""
+    job = k8s_job(log)
+    return bool(pid) and _ours(pid, K8S_RUNNER.name) and (_ours(pid, f"lilak/job={tid}") or bool(job) and _ours(pid, f"--attach {job}"))
+
+
+def _k8s_interrupt(pid: int, log: Path) -> None:
+    """SIGINT to the follower: it deletes the job. Not before it has said the job's name: one being made
+    just then would be left without anyone to delete it."""
+    for _ in range(100):
+        if k8s_job(log):
+            time.sleep(0.3)                       # it sets its handler right after that line
+            break
+        time.sleep(0.1)
+    try:
+        os.killpg(pid, signal.SIGINT)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _k8s_delete(job: str) -> None:
+    """The job itself, when nobody follows it any more."""
+    try:
+        subprocess.run(["kubectl", "-n", K8S_NS, "delete", "job", job, "--wait=false"], capture_output=True, timeout=30, env=run_env(""))
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _when(s) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).astimezone()
+    except ValueError:
+        return None
 
 
 def _under(path, root: str) -> bool:
@@ -209,18 +325,14 @@ def _mark(d: dict, tid: str, run) -> str:
         return ""
 
 
-def cap(d: dict) -> int:
-    """How many tasks may run at once (settings.max_runs, the settings tab)."""
+def cap(d: dict, k8s: bool = False) -> int:
+    """How many tasks may run at once on a server (settings.max_runs, the settings tab); as Kubernetes
+    jobs, which do not run on it, max_k8s."""
     # ponytail: counted per board; two boards on one host each have their own.
     try:
-        return max(1, int((d.get("settings") or {}).get("max_runs") or CAP))
+        return max(1, int((d.get("settings") or {}).get("max_k8s" if k8s else "max_runs") or CAP))
     except (TypeError, ValueError):
         return CAP
-
-
-def going(d: dict) -> int:
-    return sum(isinstance(st, dict) and st.get("state") == "running"
-               for r in d.get("runs") or [] if isinstance(r, dict) for st in (r.get("pipe") or {}).values())
 
 
 def before(d: dict, t: dict) -> dict | None:
@@ -234,6 +346,14 @@ def _waits(d: dict, r: dict, t: dict) -> bool:
     return bool(t.get("after")) and (after is None or (r.get("pipe") or {}).get(after["id"], {}).get("state") != "ok")
 
 
+def _limit(t: dict) -> float | None:
+    """The task's time limit, in seconds."""
+    try:
+        return float(t.get("timeout") or 0) * 60 or None
+    except (TypeError, ValueError):
+        return None
+
+
 def _kill(pid: int) -> None:
     """The task's whole process group (it was started in a session of its own)."""
     try:
@@ -243,11 +363,28 @@ def _kill(pid: int) -> None:
 
 
 class Pipeline:
-    def __init__(self, doc, data: Path):
+    """The board may be on two servers, synced both ways. Each runs, counts, stops, scans and judges only
+    what is its own (other()); of the other's it has the state, as the sync brings it."""
+    def __init__(self, doc, data: Path, here: str = ""):
         self.doc, self.logs = doc, data / "pipeline"
+        self.here = here or server_name(data)
+        self.since = data / ".on_end.json"        # {task: when it was set to start by itself}, not synced
+        self._following: set = set()              # (run id, task id): Kubernetes jobs a thread here looks after
         self._start = threading.RLock()           # one start at a time: "already running" and cap() hold
-        self._q = collections.deque()             # (run id, task id, who, chain): waiting for a place
+        self._q = collections.deque()             # (run id, task id, who, chain, user): waiting for a place
         self._draining = False
+
+    def other(self, task: dict | None, st: dict | None = None) -> str:
+        """The other server's name when the task runs there ('' when it is this one's, or anyone's). `st`:
+        where that state is from, which says it itself."""
+        at = (st or {}).get("server") or (task or {}).get("server") or ""
+        return at if at != self.here else ""
+
+    def going(self, d: dict, k8s: bool = False) -> int:
+        """How many run here now."""
+        tasks = {t.get("id"): t for t in d.get("tasks") or [] if isinstance(t, dict)}
+        return sum(isinstance(st, dict) and st.get("state") == "running" and (st.get("on") == "k8s") == k8s and not self.other(tasks.get(tid), st)
+                   for r in d.get("runs") or [] if isinstance(r, dict) for tid, st in (r.get("pipe") or {}).items())
 
     def log(self, rid: str, tid: str) -> Path:
         # no dots: ".." would climb out of logs/ and read any *.log in the data folder
@@ -261,14 +398,11 @@ class Pipeline:
             for tid, st in ((r.get("pipe") or {}) if isinstance(r, dict) else {}).items():
                 if not isinstance(st, dict) or st.get("state") != "running":
                     continue
-                try:
-                    with self.log(str(r["id"]), tid).open("rb") as f:
-                        f.seek(max(0, f.seek(0, 2) - 65536))
-                        got = STEP.findall(f.read().decode(errors="replace"))
-                except OSError:
-                    continue
-                if got and int(got[-1][1]) > 0:
-                    out.setdefault(r["id"], {})[tid] = min(100, int(got[-1][0]) * 100 // int(got[-1][1]))
+                got = STEP.findall(_tail(self.log(str(r["id"]), tid)).replace("\r", "\n"))   # rsync writes its line over with \r
+                if got:
+                    n, of, pct = got[-1]
+                    if pct or int(of) > 0:
+                        out.setdefault(r["id"], {})[tid] = min(100, int(pct) if pct else int(n) * 100 // int(of))
         return out
 
     # -- the document ---------------------------------------------------------
@@ -283,7 +417,8 @@ class Pipeline:
             return out
 
     def _set(self, rid: str, tid: str, st: dict | None) -> bool:
-        """The run's state for a task; None takes it off (a run taken out of the queue that had none)."""
+        """The run's state for a task, saying it is this server's; None takes it off (a run taken out of
+        the queue that had none)."""
         def put(d):
             r = next((x for x in d.get("runs") or [] if isinstance(x, dict) and x.get("id") == rid), None)
             if r is None:
@@ -291,7 +426,7 @@ class Pipeline:
             if st is None:
                 (r.get("pipe") or {}).pop(tid, None)
             else:
-                r.setdefault("pipe", {})[tid] = st
+                r.setdefault("pipe", {})[tid] = {"server": self.here, **st}
             r["updatedAt"] = _now()
             return True
         return self._change(put)
@@ -309,6 +444,8 @@ class Pipeline:
         """'' when the task may run for this run now, else why not (the button's reason)."""
         if not fits(t, r):
             return say("이 런의 소스에 붙은 작업이 아닙니다.", "This task is not for runs of this source.")
+        if self.other(t):
+            return self._there(self.other(t))
         st = (r.get("pipe") or {}).get(t["id"], {}).get("state")
         if st == "running":
             return say("이미 돌고 있습니다.", "It is running already.")
@@ -321,6 +458,13 @@ class Pipeline:
         p = paths(t, str(r.get("run") or ""))
         if not p["file"].is_file():
             return say(f"작업 파일이 없습니다: {p['file']}", f"No such task file: {p['file']}")
+        if on_k8s(t):
+            if not k8s_ok():
+                return say("이 서버에서는 쿠버네티스로 돌릴 수 없습니다.", "This server cannot run it on Kubernetes.")
+            if p["file"].suffix != ".mac":
+                return say("쿠버네티스로는 .mac 파일만 돌립니다.", "Only a .mac file runs on Kubernetes.")
+            if not CPU.fullmatch(str(t.get("cpu") or "1")) or not MEMORY.fullmatch(str(t.get("memory") or "4Gi")):
+                return say("CPU는 1이나 500m, 메모리는 4Gi나 512Mi처럼 씁니다.", "CPU is like 1 or 500m, memory like 4Gi or 512Mi.")
         # Every folder asked at once, so the portal's Outside paths holds all of them to approve together.
         want = dict.fromkeys([p["dir"], p["output"].parent if p["output"] else p["dir"], *([p["input"].parent] if p["input"] else [])])
         no = [str(x) for x in want if not reach(x, WHY)]
@@ -331,7 +475,14 @@ class Pipeline:
             return say(f"입력이 아직 없습니다: {p['input']}", f"No input yet: {p['input']}")
         return ""
 
-    def start(self, rid: str, tid: str, who: str, chain: frozenset = frozenset(), queued: bool = False) -> dict:
+    @staticmethod
+    def _there(server: str) -> str:
+        return say(f"이 작업은 {server} 서버에서 돕니다. 그 서버의 런보드에서 돌리고 멈춥니다.",
+                   f"This task runs on {server}: it is started and stopped on that server's runboard.")
+
+    def start(self, rid: str, tid: str, who: str, chain: frozenset = frozenset(), queued: bool = False, user: str = "") -> dict:
+        """`who` is written on the run (an address, or "runboard" for one that starts by itself); `user`, the
+        presser's username, goes on a Kubernetes job (k8s_cmd), through the queue too, and is kept nowhere else."""
         with self._start:
             d = self.doc.read()
             r, t = self._find(d, rid, tid)
@@ -341,33 +492,39 @@ class Pipeline:
             if no:
                 # Refused: the run shows ✗ with why (and its log says so), not "never ran" — as a
                 # refused turn in the queue does. One running or waiting, or waiting on the task
-                # before it (it follows that one by itself), or not this source's, is left as it is.
-                if ((r.get("pipe") or {}).get(tid) or {}).get("state") not in ("running", "queued") and fits(t, r) and not _waits(d, r, t):
+                # before it (it follows that one by itself), or not this source's or this server's, is left as it is.
+                if (((r.get("pipe") or {}).get(tid) or {}).get("state") not in ("running", "queued") and fits(t, r)
+                        and not self.other(t) and not _waits(d, r, t)):
                     log = self.log(rid, tid)
                     log.parent.mkdir(parents=True, exist_ok=True)
                     log.write_text(f"(not started) {no}\n")
                     self._set(rid, tid, {"state": "failed", "at": _now(), "end": _now(), "by": who, "why": no})
                 raise HTTPException(409, no)
-            if not queued and going(d) >= cap(d):     # full: it waits its turn, and starts by itself
-                return self._put(rid, tid, who, (r.get("pipe") or {}).get(tid) or {}, chain)
+            k8s = on_k8s(t)
+            if not queued and self.going(d, k8s) >= cap(d, k8s):     # full: it waits its turn, and starts by itself
+                return self._put(rid, tid, who, (r.get("pipe") or {}).get(tid) or {}, chain, user)
             p = paths(t, str(r["run"]))
             for x in {p["dir"], p["output"].parent if p["output"] else p["dir"]}:
                 require_reach(x, WHY)
             run = str(number(r["run"]))
-            sh = f"cd {shlex.quote(str(p['dir']))} && {line(t, p['file'])}"
+            sh = shlex.join(k8s_cmd(t, p, run, user)) if k8s else f"cd {shlex.quote(str(p['dir']))} && {line(t, p['file'])}"
             log = self.log(rid, tid)
             log.parent.mkdir(parents=True, exist_ok=True)
             with log.open("w") as f:
                 f.write(f"$ RUN={run} {sh}\n")
-            proc = subprocess.Popen([SHELL, "-lc", sh], stdout=log.open("a"), stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, env=run_env(run), start_new_session=True)
+            # RUN_LIVE: the DAQ is still writing this run, for a task that has to know (jobrun/pull_run.sh).
+            env = {**run_env(run), "RUN_LIVE": "1" if (r.get("daq") or {}).get("live") else ""}
+            proc = subprocess.Popen(k8s_cmd(t, p, run, user) if k8s else [SHELL, "-lc", sh], stdout=log.open("a"), stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, env=env, start_new_session=True)
             _procs[(rid, tid)] = proc
-            st = {"state": "running", "at": _now(), "by": who, "pid": proc.pid, "mark": str(p["file"])}
+            st = {"state": "running", "at": _now(), "by": who, "pid": proc.pid, "mark": str(p["file"]), **({"on": "k8s"} if k8s else {})}
+            if k8s:
+                self._following.add((rid, tid))
             self._set(rid, tid, st)
-        try:
-            limit = float(t.get("timeout") or 0) * 60 or None
-        except (TypeError, ValueError):
-            limit = None
+        limit = _limit(t)
+        if k8s:
+            threading.Thread(target=self._follow, args=(rid, tid, st, p["output"], limit, chain | {tid}, proc), daemon=True).start()
+            return st
         threading.Thread(target=self._wait, args=(rid, tid, proc, st, p["output"], limit, chain | {tid}),
                          daemon=True).start()
         return st
@@ -385,25 +542,78 @@ class Pipeline:
         if self._ok(rid, tid):
             self._next(rid, tid, chain)
 
-    def _ok(self, rid: str, tid: str) -> bool:
+    def _follow(self, rid: str, tid: str, st: dict, out: Path | None, limit, chain, proc=None) -> None:
+        """A Kubernetes job to its end, which its log says ("[k8s] end N"). Its follower gone before that (a
+        restart of the portal ends it, not the job; so `proc` None: the one before us had it): followed
+        again by the job's name. Stopped or over its time with nobody following: the job is deleted here."""
+        log, late, tries, pid = self.log(rid, tid), False, 0, st.get("pid")
+        began, more = _when(st.get("at")), {}
+        stopping = lambda: self._state(rid, tid).get("stopping")  # noqa: E731
+        try:
+            while True:
+                if proc.poll() is None if proc else _k8s_ours(pid, tid, log):
+                    if limit and not late and began and time.time() - began.timestamp() > limit:
+                        late = True
+                        _k8s_interrupt(pid, log)
+                    time.sleep(0.5)
+                    continue
+                rc, job = k8s_end(log), k8s_job(log)
+                if rc is not None:
+                    break
+                if not job:                       # refused before there was a job: the log says why
+                    rc = (proc.returncode if proc else 0) or 1
+                    break
+                if tries or proc:
+                    time.sleep(K8S_WAIT)
+                if late or stopping():
+                    _k8s_delete(job)
+                    rc = 130
+                    break
+                if tries >= K8S_TRIES:
+                    rc, more = 1, {"why": say(f"쿠버네티스 잡 {job}을(를) 더 따라가지 못합니다. 잡은 아직 돌고 있을 수 있습니다.",
+                                              f"Lost sight of the Kubernetes job {job}; it may still be running.")}
+                    break
+                tries += 1
+                with self._start, log.open("a") as f:      # stop() is not in between
+                    if stopping():
+                        continue
+                    proc = subprocess.Popen([sys.executable, str(K8S_RUNNER), "--attach", job], stdout=f, stderr=subprocess.STDOUT,
+                                            stdin=subprocess.DEVNULL, env=run_env(""), start_new_session=True)
+                    pid, st = proc.pid, {**st, "pid": proc.pid}
+                    _procs[(rid, tid)] = proc
+                    self._set(rid, tid, st)
+            job = k8s_job(log)
+            self._done(rid, tid, {**st, **({"job": job} if job else {})}, out, rc, **more, **({"timeout": True} if late else {}))
+        finally:
+            _procs.pop((rid, tid), None)
+            self._following.discard((rid, tid))
+        if self._ok(rid, tid):
+            self._next(rid, tid, chain)
+
+    def _state(self, rid: str, tid: str) -> dict:
         r = next((x for x in self.doc.read().get("runs") or [] if isinstance(x, dict) and x.get("id") == rid), {})
-        return ((r.get("pipe") or {}).get(tid) or {}).get("state") == "ok"
+        return (r.get("pipe") or {}).get(tid) or {}
+
+    def _ok(self, rid: str, tid: str) -> bool:
+        return self._state(rid, tid).get("state") == "ok"
 
     def _done(self, rid: str, tid: str, st: dict, out: Path | None, rc, **more) -> None:
         got = found(out)
-        r = next((x for x in self.doc.read().get("runs") or [] if isinstance(x, dict) and x.get("id") == rid), {})
-        by = ((r.get("pipe") or {}).get(tid) or {}).get("stopping")
+        by = self._state(rid, tid).get("stopping")
         ok = rc == 0 and not more and not by and (got or not out)
         self._set(rid, tid, {**{k: v for k, v in st.items() if k not in ("pid", "mark")}, **more,
                              **({"stopped": by} if by else {}),
                              "state": "ok" if ok else "failed", "end": _now(), "exit": rc, "output": got})
 
-    def queue(self, rids: list, tid: str, who: str) -> dict:
+    def queue(self, rids: list, tid: str, who: str, user: str = "") -> dict:
         """The picked runs, as many at a time as cap() says. A run already waiting or running is
         left as it is; the state it had is kept (`prev`)."""
         n = 0
         with self._start:
             d = self.doc.read()
+            there = self.other(next((t for t in d.get("tasks") or [] if isinstance(t, dict) and t.get("id") == tid), None))
+            if there:
+                raise HTTPException(409, self._there(there))
             for rid in dict.fromkeys(str(x) for x in rids):
                 try:
                     r, t = self._find(d, rid, tid)
@@ -414,14 +624,14 @@ class Pipeline:
                 st = (r.get("pipe") or {}).get(tid) or {}
                 if st.get("state") in ("running", "queued"):
                     continue
-                self._put(rid, tid, who, st)
+                self._put(rid, tid, who, st, user=user)
                 n += 1
         return {"queued": n}
 
-    def _put(self, rid: str, tid: str, who: str, had: dict, chain: frozenset = frozenset()) -> dict:
+    def _put(self, rid: str, tid: str, who: str, had: dict, chain: frozenset = frozenset(), user: str = "") -> dict:
         """Into the queue (under _start); the thread that empties it runs while there is something in it."""
         st = {"state": "queued", "at": _now(), "by": who, "prev": had or None}
-        self._q.append((rid, tid, who, chain))
+        self._q.append((rid, tid, who, chain, user))
         self._set(rid, tid, st)
         if not self._draining:
             self._draining = True
@@ -429,21 +639,25 @@ class Pipeline:
         return st
 
     def _ready(self) -> tuple | None:
-        """The first in the queue that may start now: there is room, and the task it comes after is
-        not itself waiting or running for that run."""
+        """The first in the queue that may start now: there is room (here, or among the Kubernetes jobs),
+        and the task it comes after is not itself waiting or running for that run."""
         d = self.doc.read()
-        busy = going(d)
-        if busy >= cap(d):
-            return None
+        busy = [self.going(d, k) for k in (False, True)]
+        full = [busy[k] >= cap(d, bool(k)) for k in (0, 1)]
+        waits = any(busy)
         for job in self._q:
             try:
                 r, t = self._find(d, job[0], job[1])
             except HTTPException:
                 return job                           # gone meanwhile: start() says so
+            if full[on_k8s(t)]:
+                continue
             b = before(d, t)
-            if not b or ((r.get("pipe") or {}).get(b["id"]) or {}).get("state") not in ("running", "queued"):
+            bst = b and (r.get("pipe") or {}).get(b["id"]) or {}
+            if bst.get("state") not in ("running", "queued"):
                 return job
-        return None if busy else self._q[0]          # all wait on each other: the first is refused, saying why
+            waits = waits or bool(self.other(b, bst))    # it goes on, on the other server
+        return None if waits else self._q[0]          # all wait on each other: the first is refused, saying why
 
     def _drain(self) -> None:
         try:
@@ -463,9 +677,9 @@ class Pipeline:
                 self._draining = False
             raise
 
-    def _go(self, rid: str, tid: str, who: str, chain: frozenset) -> None:
+    def _go(self, rid: str, tid: str, who: str, chain: frozenset, user: str) -> None:
         try:
-            self.start(rid, tid, who, chain, queued=True)
+            self.start(rid, tid, who, chain, queued=True, user=user)
         except Exception as e:                       # not ready after all, or could not start: said on the run, the next one goes
             why = str(e.detail) if isinstance(e, HTTPException) else f"{type(e).__name__}: {e}"
             try:
@@ -478,8 +692,10 @@ class Pipeline:
         A run waiting its turn is taken out of the queue and has the state it had before."""
         with self._start:
             d = self.doc.read()
-            r, _t = self._find(d, rid, tid)
+            r, t = self._find(d, rid, tid)
             st = (r.get("pipe") or {}).get(tid) or {}
+            if st.get("state") in ("running", "queued") and self.other(t, st):
+                raise HTTPException(409, self._there(self.other(t, st)))
             if st.get("state") == "queued":
                 for x in [x for x in self._q if x[:2] == (rid, tid)]:
                     self._q.remove(x)
@@ -489,6 +705,18 @@ class Pipeline:
                 raise HTTPException(409, say("돌고 있지 않습니다.", "It is not running."))
             proc = _procs.get((rid, tid))
             pid = proc.pid if proc else st.get("pid")
+            if st.get("on") == "k8s":
+                log = self.log(rid, tid)
+                if (rid, tid) not in self._following:    # nobody has it: the job is ended all the same
+                    job = k8s_job(log)
+                    if job and k8s_end(log) is None:
+                        _k8s_delete(job)
+                    self._set(rid, tid, {**st, "state": "failed", "end": _now(), "lost": True})
+                    return {"stopped": bool(job)}
+                self._set(rid, tid, {**st, "stopping": who})     # _follow() ends it
+                if proc and proc.poll() is None or not proc and _k8s_ours(pid, tid, log):
+                    threading.Thread(target=_k8s_interrupt, args=(pid, log), daemon=True).start()
+                return {"stopped": True}
             if not proc and not (pid and _ours(pid, _mark(d, tid, r.get("run")))):
                 self._set(rid, tid, {**st, "state": "failed", "end": _now(), "lost": True})
                 return {"stopped": False}
@@ -512,7 +740,7 @@ class Pipeline:
 
     def scan(self, rids: set | None = None) -> int:
         """Outputs made outside runboard (lilak_flow, by hand): a task whose output is there is done.
-        A run that is going or went wrong here is left as it is."""
+        A run that is going or went wrong here is left as it is, and so is what the other server runs or found."""
         def put(d):
             n = 0
             for r in d.get("runs") or []:
@@ -521,30 +749,57 @@ class Pipeline:
                 for t in d.get("tasks") or []:
                     have = (r.get("pipe") or {}).get(t.get("id"), {})
                     if (have.get("state") in ("running", "failed") or not t.get("output")
-                            or t.get("kind") == "scope" or not fits(t, r)):
+                            or t.get("kind") == "scope" or not fits(t, r) or self.other(t) or self.other(t, have)):
                         continue
                     try:
                         got = found(paths(t, str(r["run"]))["output"])
                     except HTTPException:
                         continue
                     if got and have.get("output") != got:
-                        r.setdefault("pipe", {})[t["id"]] = {"state": "ok", "found": True, "output": got,
+                        r.setdefault("pipe", {})[t["id"]] = {"server": self.here, "state": "ok", "found": True, "output": got,
                                                              "end": datetime.fromtimestamp(os.path.getmtime(got), timezone.utc)
                                                              .isoformat(timespec="seconds").replace("+00:00", "Z")}
                         n += 1
             return n
         return self._change(put) or 0
 
+    def ended(self) -> None:
+        """The tasks set to start by themselves when a run ends (`on_end`; the DAQ says it: daq.stopped, not
+        live), into the queue: for runs that ended after it was set, and have no state for the task yet.
+        Only a task that names this server: on a board that is on two, both would start one that names none."""
+        d = self.doc.read()
+        on = {t["id"]: t for t in d.get("tasks") or [] if isinstance(t, dict) and t.get("on_end") and t.get("server") == self.here and t.get("kind") != "scope"}
+        try:
+            had = json.loads(self.since.read_text())
+        except (OSError, ValueError):
+            had = {}
+        since = {tid: had.get(tid) or _now() for tid in on}
+        if since != had:
+            self.since.parent.mkdir(parents=True, exist_ok=True)
+            self.since.write_text(json.dumps(since))
+        for tid, t in on.items():
+            due = []
+            for r in d.get("runs") or []:
+                daq = (r.get("daq") if isinstance(r, dict) else None) or {}
+                end = _when(daq.get("stopped")) if daq.get("stopped") and not daq.get("live") else None
+                if end and end > _when(since[tid]) and tid not in (r.get("pipe") or {}) and fits(t, r) and not _waits(d, r, t):
+                    due.append((end, r["id"]))
+            if due:
+                self.queue([rid for _, rid in sorted(due)], tid, "runboard")
+
     def lost(self) -> None:
-        """At start: a task left running by the runboard before this one. Still going (its
-        shell is there, a session of its own outlives us): watched until it ends, then judged
-        by its output. Gone: failed, `lost`."""
-        keep = []
+        """At start: a task left running by the runboard before this one (not the other server's, whose
+        state came by the sync). Still going (its shell is there, a session of its own outlives us):
+        watched until it ends, then judged by its output. A Kubernetes job: followed again. Gone: failed, `lost`."""
+        keep, jobs = [], []
         def put(d):
             n = 0
+            tasks = {t.get("id"): t for t in d.get("tasks") or [] if isinstance(t, dict)}
             for r in d.get("runs") or []:
                 pipe = (r.get("pipe") or {}) if isinstance(r, dict) else {}
                 for tid, st in list(pipe.items()):
+                    if self.other(tasks.get(tid), st):
+                        continue
                     if st.get("state") == "queued":     # the queue went with the old process
                         if st.get("prev"):
                             pipe[tid] = st["prev"]
@@ -554,16 +809,26 @@ class Pipeline:
                         continue
                     if st.get("state") != "running" or (r.get("id"), tid) in _procs:
                         continue
+                    if st.get("on") == "k8s" and (k8s_job(self.log(r["id"], tid)) or _k8s_ours(st.get("pid"), tid, self.log(r["id"], tid))):
+                        jobs.append((r["id"], tid, dict(st), tasks.get(tid) or {}, r.get("run")))
+                        continue
                     mark = _mark(d, tid, r.get("run"))
                     if st.get("pid") and _ours(st["pid"], mark):
                         keep.append((r.get("id"), tid, {**st, "mark": mark}, r.get("run")))
                         continue
-                    st.update(state="failed", end=_now(), lost=True)
+                    st.update(server=self.here, state="failed", end=_now(), lost=True)
                     n += 1
             return n
         self._change(put)
         for rid, tid, st, run in keep:
             threading.Thread(target=self._adopt, args=(rid, tid, st, run), daemon=True).start()
+        for rid, tid, st, t, run in jobs:
+            try:
+                out = paths(t, str(run))["output"] if t else None
+            except HTTPException:
+                out = None
+            self._following.add((rid, tid))
+            threading.Thread(target=self._follow, args=(rid, tid, {**st, "adopted": True}, out, _limit(t), frozenset({tid})), daemon=True).start()
 
     def _adopt(self, rid: str, tid: str, st: dict, run) -> None:
         while _ours(st["pid"], st.get("mark") or ""):

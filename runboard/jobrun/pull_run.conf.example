@@ -1,0 +1,8 @@
+# Settings of pull_run.sh: copy to ~/.config/runboard/pull_run.conf on the server that pulls.
+# The task on the pipeline tab: kind bash, file …/runboard/jobrun/pull_run.sh, output $RAW_TO/copied/run_{run:04d}.txt
+RAW_FROM=user@daq-server:/path/to/acquisition/run    # the folder with cobo0/ … mutant/ in it, itself (links are not followed); with an rrsync key, the path under its folder
+RAW_TO=/data/raw                                     # where they go, the same folders
+RAW_BWLIMIT=50000                                    # kB/s, over all copies. To be measured while the DAQ takes data
+#RAW_SSH="ssh -i ~/.ssh/key_for_this"
+#RAW_DIRS="cobo0 cobo1 cobo2 cobo3 cobo4 cobo5 mutant"
+#RAW_SETTLE=20                                       # seconds at least between the two looks at the source

@@ -16,6 +16,7 @@ The pipeline (pipeline.py) runs each run's tasks.
 import copy
 import json
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -26,7 +27,7 @@ from pathlib import Path
 from fastapi import Body, Depends, FastAPI, HTTPException
 
 from lilak_portal_auth import is_manager, manager, say, signed_in
-from pipeline import Pipeline, fits, flow_id, raw
+from pipeline import Pipeline, fits, flow_id, k8s_ok, raw
 from rackstore.store import Document, mount_spa, mount_uploads
 
 DATA = Path(os.environ.get("RUNBOARD_DATA_DIR", "./data"))
@@ -65,8 +66,10 @@ mount_uploads(app, DATA / "uploads")   # the runs' files, beside the document
 PIPE = Pipeline(DOC, DATA)
 
 DAQ = "ganil_daq_monitoring"
-FOLLOW = DATA / "follow.json"           # {"ganil_daq": true}: read the DAQ by itself
+FOLLOW = DATA / ".follow.json"          # {"ganil_daq": true}: read the DAQ by itself. A dot file: this server's, not synced
+FOLLOW_OLD = DATA / "follow.json"       # where it was, which a sync carried to the other server
 FOLLOW_S = 30
+END_S = 10                              # how often the runs that ended are looked at for tasks that start by themselves
 # What the DAQ owns on a row: written again on every import. The rest (date, time,
 # note, source) is filled only where the row has nothing, so a hand-written run keeps its words.
 DAQ_FIELDS = ("stop", "length", "size", "datafiles", "daq")
@@ -190,10 +193,14 @@ def _import(who: str, want: set | None = None, limit: int = 5000) -> dict:
 
 
 def _following() -> bool:
-    try:
-        return bool(json.loads(FOLLOW.read_text()).get("ganil_daq"))
-    except (OSError, ValueError):
-        return False
+    for f in (FOLLOW, FOLLOW_OLD):
+        if f is FOLLOW_OLD and not (ROOT / DAQ / ".port").is_file():
+            break                                # set on the server that has the DAQ, which this is not
+        try:
+            return bool(json.loads(f.read_text()).get("ganil_daq"))
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def _follow_loop() -> None:
@@ -207,19 +214,32 @@ def _follow_loop() -> None:
                 pass
 
 
+def _end_loop() -> None:
+    """The tasks that start when a run ends (Pipeline.ended)."""
+    while True:
+        time.sleep(END_S)
+        try:
+            PIPE.ended()
+        except Exception as e:  # noqa: BLE001 -- the next round looks again
+            print(f"runboard: tasks at a run's end: {type(e).__name__}: {e}", flush=True)
+
+
 @app.on_event("startup")
 def _start() -> None:
     PIPE.lost()
     threading.Thread(target=_follow_loop, daemon=True).start()
+    threading.Thread(target=_end_loop, daemon=True).start()
 
 
 @app.get("/api/import/sources")
 def import_sources(_: dict = Depends(signed_in)) -> dict:
     """The board's sources, whether a run is of none of them (`rest`), what it may read runs from (the DAQ;
-    nptool_runner's project) and whether it follows the DAQ."""
-    have = _sources()
+    nptool_runner's project) and whether it follows the DAQ. And this server's name, whether it has Kubernetes,
+    and whether tasks run on another one too (`shared`: the page reads what the sync brings)."""
+    have, doc = _sources(), DOC.read()
     keys = {s.get("from") or s.get("id") for s in have}
-    return {"sources": have, "rest": any((r.get("source") or "manual") not in keys for r in DOC.read().get("runs") or []),
+    return {"sources": have, "rest": any((r.get("source") or "manual") not in keys for r in doc.get("runs") or []),
+            "server": PIPE.here, "k8s": k8s_ok(), "shared": any(PIPE.other(t) for t in doc.get("tasks") or []),
             "ganil_daq": _in_set() and (ROOT / DAQ / ".port").is_file(), "follow": _following(),
             "nptool": _set().get("nptool_runner") or "" if _reads("nptool_runner") else ""}
 
@@ -239,13 +259,14 @@ def import_follow(body: dict = Body(...), _: dict = Depends(manager)) -> dict:
         raise HTTPException(409, f"{DAQ} is not a source of this board, or not in its project's share set")
     DATA.mkdir(parents=True, exist_ok=True)
     FOLLOW.write_text(json.dumps({"ganil_daq": on}))
+    FOLLOW_OLD.unlink(missing_ok=True)
     return {"follow": on}
 
 
 @app.post("/api/pipeline/run")
 def pipeline_run(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
     """Start task `task` for run record `run` (ids) — a manager's, it runs on this host."""
-    return PIPE.start(str(body.get("run") or ""), str(body.get("task") or ""), me.get("email") or me.get("username") or "")
+    return PIPE.start(str(body.get("run") or ""), str(body.get("task") or ""), me.get("email") or me.get("username") or "", user=me.get("username") or "")
 
 
 @app.post("/api/pipeline/queue")
@@ -254,7 +275,7 @@ def pipeline_queue(body: dict = Body(...), me: dict = Depends(manager)) -> dict:
     runs = body.get("runs") or []
     if not isinstance(runs, list):
         raise HTTPException(400, "runs is a list of run ids")
-    return PIPE.queue(runs, str(body.get("task") or ""), me.get("email") or me.get("username") or "")
+    return PIPE.queue(runs, str(body.get("task") or ""), me.get("email") or me.get("username") or "", me.get("username") or "")
 
 
 @app.post("/api/pipeline/stop")
@@ -296,7 +317,8 @@ def pipeline_progress(_: dict = Depends(signed_in)) -> dict:
 @app.get("/api/pipeline/log")
 def pipeline_log(run: str, task: str, _: dict = Depends(signed_in)) -> dict:
     f = PIPE.log(run, task)
-    return {"text": f.read_text(errors="replace")[-60000:] if f.is_file() else ""}
+    # a line written over with \r (rsync's progress) as it stands now
+    return {"text": re.sub(r"[^\n]*\r(?!\n)", "", f.read_bytes()[-2_000_000:].decode(errors="replace"))[-60000:] if f.is_file() else ""}
 
 
 # Must stay last: the catch-all would shadow /api/*.

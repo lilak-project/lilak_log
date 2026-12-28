@@ -8,7 +8,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { tr } from 'lilak-ui/i18n.jsx'
 import { PORTAL_BASE, RackField, SettingCard, authHeaders, isManager, linkProject, openInService } from 'racklist'
-import { fits } from './src.jsx'
+import { elsewhere, first, fits } from './src.jsx'
 import { Ico } from 'racklist/iconbutton.jsx'
 
 const ask = async (url, body) => {
@@ -123,6 +123,7 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
   if (!t || !fits(r, t)) return null
   const tasks = chain(ctx.doc?.tasks)
   const hush = (e) => e.stopPropagation()
+  const there = elsewhere(t)                         // the other server's to run: its state is shown, not touched
   if (t.kind === 'scope') {
     const open = async (e) => {
       hush(e)
@@ -133,7 +134,7 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
     }
     return (
       <span className="rb-chip">
-        <button type="button" className={refused ? 'bad' : ''} disabled={sending} title={refused || tr('rb_pipe_scope')} onClick={open}>
+        <button type="button" className={refused ? 'bad' : ''} disabled={sending || !!there} title={there ? tr('rb_pipe_there', there) : refused || tr('rb_pipe_scope')} onClick={open}>
           {sending ? '… ' : refused ? <><Ico name="warning" />{' '}</> : ''}scope</button>
       </span>
     )
@@ -147,13 +148,14 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
     catch (err) { setRefused(err.message); ctx.say?.(`${r.run} · ${t.name}: ${err.message}`) }
     finally { setSending(false) }
   }
-  const why = waiting(r, t, tasks) || (isManager() ? '' : tr('rb_pipe_manager'))
+  const why = (there && tr('rb_pipe_there', there)) || waiting(r, t, tasks) || (isManager() ? '' : tr('rb_pipe_manager'))
   let run
   if (live) {
+    const far = elsewhere(t, st)
     const at = st.state === 'running' ? pct : undefined
     run = (
-      <button type="button" className={at == null ? 'run' : 'run far'} style={at == null ? undefined : { '--far': `${at}%` }} disabled={!isManager() || st.stopping}
-        title={st.state === 'queued' ? tr('rb_pipe_unqueue') : tr('rb_pipe_stop')} onClick={send('pipeline/stop')}>
+      <button type="button" className={at == null ? 'run' : 'run far'} style={at == null ? undefined : { '--far': `${at}%` }} disabled={!isManager() || st.stopping || !!far}
+        title={far ? tr('rb_pipe_there', far) : st.state === 'queued' ? tr('rb_pipe_unqueue') : tr('rb_pipe_stop')} onClick={send('pipeline/stop')}>
         {st.state === 'queued' ? tr('rb_pipe_queued') : at == null ? tr('rb_pipe_running') : `${at}%`} <Ico name="stop" weight="fill" /></button>)
   } else if (RAN.has(st.state)) {
     run = (
@@ -172,11 +174,12 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
       <button type="button" className="bad" title={`${refused} · ${tr('rb_pipe_run')}`} onClick={send('pipeline/run')}>
         ⚠ {tr('rb_pipe_btn_run')}</button>)
   }
-  const root = st.state === 'ok' && /\.root$/.test(st.output || '')
+  const made = elsewhere(t, st)                      // its output is on that server's disk
+  const root = !made && st.state === 'ok' && /\.root$/.test(st.output || '')
   return (
     <span className="rb-chip">
       {run}
-      <button type="button" disabled={!root} title={root ? `${tr('rb_pipe_view')} — ${st.output}` : tr('rb_pipe_noview')}
+      <button type="button" disabled={!root} title={root ? `${tr('rb_pipe_view')} — ${st.output}` : made ? tr('rb_pipe_made_there', made) : tr('rb_pipe_noview')}
         onClick={(e) => { hush(e); toViewer(st.output) }}>{tr('rb_pipe_btn_viewer')}</button>
       {!inInfo && <button type="button" title={tr('rb_pipe_info')} onClick={(e) => { hush(e); ctx.openItem?.(r.id) }}>{tr('rb_pipe_btn_info')}</button>}
     </span>
@@ -190,6 +193,7 @@ export function PipeHead({ i, h }) {
   const t = taskAt(h.doc, i)
   if (!t || t.kind === 'scope' || !isManager()) return null
   const picked = h.picked()
+  const there = elsewhere(t)
   const ran = picked.filter((r) => RAN.has(r.pipe?.[t.id]?.state)).length
   const go = async (e) => {
     e.stopPropagation()
@@ -203,27 +207,30 @@ export function PipeHead({ i, h }) {
     } catch (err) { h.say?.(`${t.name}: ${err.message}`) }
   }
   return (
-    <button type="button" className={`rb-head${armed ? ' arm' : ''}`} onClick={go} disabled={!picked.length}
-      title={!picked.length ? tr('rb_pipe_pick') : armed ? tr('rb_pipe_again_n', ran, picked.length) : tr('rb_pipe_run_picked', picked.length)}>
+    <button type="button" className={`rb-head${armed ? ' arm' : ''}`} onClick={go} disabled={!picked.length || !!there}
+      title={there ? tr('rb_pipe_there', there) : !picked.length ? tr('rb_pipe_pick') : armed ? tr('rb_pipe_again_n', ran, picked.length) : tr('rb_pipe_run_picked', picked.length)}>
       {armed ? tr('rb_pipe_again_q') : <Ico name="play" weight="fill" />}</button>
   )
 }
 
-/** The settings tab's own part: how many tasks run at once (backend pipeline.py cap). */
+/** The settings tab's own part: how many tasks run at once, and how many Kubernetes jobs (backend pipeline.py cap). */
 export function RunSettings({ api }) {
+  return <><MaxCard api={api} k="max_runs" name="rb_set_max" />{first.k8s && <MaxCard api={api} k="max_k8s" name="rb_set_max_k8s" />}</>
+}
+function MaxCard({ api, k, name }) {
   const set = api.doc.settings || {}
-  const now = String(set.max_runs || 5)
+  const now = String(set[k] || 5)
   const [v, setV] = useState(now)
   useEffect(() => setV(now), [now])
   const n = Math.floor(Number(v))
   const ok = n >= 1 && String(n) !== now
-  const put = () => api.commit({ settings: { ...set, max_runs: n } }, `${tr('rb_set_max')} ${n}`)
+  const put = () => api.commit({ settings: { ...set, [k]: n } }, `${tr(name)} ${n}`)
   return (
     <SettingCard icon="play" title={tr('rb_set_run')} dirty={ok} onSave={put}>
-      <RackField label={tr('rb_set_max')}>
-        <input type="number" className="rl-in" min="1" step="1" style={{ width: 70 }} value={v} aria-label={tr('rb_set_max')}
+      <RackField label={tr(name)}>
+        <input type="number" className="rl-in" min="1" step="1" style={{ width: 70 }} value={v} aria-label={tr(name)}
           onChange={(e) => setV(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && ok) put() }} />
-        <span className="rl-hint">{tr('rb_set_max_hint')}</span>
+        <span className="rl-hint">{tr(`${name}_hint`)}</span>
       </RackField>
     </SettingCard>
   )
@@ -257,6 +264,7 @@ export function PipeInfo({ rec: form, ctx }) {
           [tr('rb_t_kind'), t.kind], [tr('rb_t_target'), t.target],
           [tr('rb_t_input'), fill(t.input, num)], [tr('rb_t_output'), fill(t.output, num)],
           [tr('rb_t_after'), t.after], [tr('rb_t_timeout'), t.timeout ? `${t.timeout} min` : ''],
+          [tr('rb_t_server'), st.server || t.server], [tr('rb_i_job'), st.job],
           [tr('rb_i_by'), st.by], [tr('rb_i_start'), when(st.at)], [tr('rb_i_end'), when(st.end)],
           [tr('rb_i_took'), took(st.at, st.end)], [tr('rb_i_exit'), st.exit ?? ''],
           [tr('rb_i_file'), st.output || ''], [tr('rb_i_why'), st.why || ''],
@@ -344,13 +352,13 @@ export function mergeNp(runs, got, now = new Date().toISOString()) {
   return { runs: out, added, updated }
 }
 
-/** Draws nothing: while the board follows the DAQ, the open page reads the document again too, so a run
+/** Draws nothing: while the board follows the DAQ (or is on two servers), the open page reads the document again too, so a run
  *  the backend filled in shows by itself. Asked first, so a backend that is down is not an error on the page. */
 export function KeepFresh({ reload }) {
   const now = useRef(reload)
   now.current = reload
   useEffect(() => {
-    const look = () => { if (!document.hidden) call('import/sources').then((s) => { if (s.follow) now.current?.() }).catch(() => {}) }
+    const look = () => { if (!document.hidden) call('import/sources').then((s) => { if (s.follow || s.shared) now.current?.() }).catch(() => {}) }
     const t = setInterval(look, 15000)
     document.addEventListener('visibilitychange', look)      // back on this tab: at once
     return () => { clearInterval(t); document.removeEventListener('visibilitychange', look) }

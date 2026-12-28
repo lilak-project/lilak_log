@@ -10,6 +10,9 @@ export const srcKey = (s) => s.from || s.id
 // What import/sources said before the document is in (main.jsx): the tabs stand as they will be.
 export let first = {}
 export const begin = (s) => { first = s || {} }
+/** The other server's name when a task (or a state it left) is that one's; '' when it is ours or nobody's.
+ *  As the backend's other(). */
+export const elsewhere = (t, st) => { const at = st?.server || t?.server || ''; return first.server && at !== first.server ? at : '' }
 export const srcList = (doc) => ((doc || first).sources || []).filter((s) => s?.id && String(s.name || '').trim()).reverse()
 const FROM = ['ganil_daq', 'nptool_runner']
 export const fromOptions = [['', tr('rb_src_manual')], ...FROM.map((v) => [v, tr(`rb_src_${v}`)])]
@@ -29,6 +32,18 @@ export const srcsOf = (v) => (!v ? null : Array.isArray(v) ? v : v === 'none' ? 
 export const fits = (r, t) => { const on = srcsOf(t?.source); return !on || on.includes(srcAt(r)) }
 /** … and does it stand on the tab of source `s` (none: a tab of several)? */
 export const onTab = (t, s) => { const on = srcsOf(t?.source); return !on || (s ? on.includes(s) : on.length > 0) }
+
+/** A task's server: typed, with this one and those other tasks name offered. */
+export function ServerEdit({ value, onChange, ctx }) {
+  const names = [...new Set([first.server, ...(ctx?.doc?.tasks || []).map((t) => t.server)].filter(Boolean))]
+  return (
+    <>
+      <input className="rl-in" list="rb-servers" style={{ width: 160 }} value={value || ''} onChange={(e) => onChange(e.target.value.trim())} aria-label={tr('rb_t_server')} />
+      <datalist id="rb-servers">{names.map((n) => <option key={n} value={n} />)}</datalist>
+      <span className="rl-hint">{tr('rb_t_server_hint', first.server || '?')}</span>
+    </>
+  )
+}
 
 const nameOf = (doc, k) => srcList(doc).find((s) => srcKey(s) === k)?.name
   || (k === 'manual' || FROM.includes(k) ? tr(`rb_src_${k}`) : k)

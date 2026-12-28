@@ -9,7 +9,7 @@ import { tr } from 'lilak-ui/i18n.jsx'
 import { portalUser } from 'racklist'
 import { FlowLink, inFlow, PipeCell, PipeHead, PipeInfo, PipeLogs, taskAt } from './pipe.jsx'
 import { ColumnValues, TYPES, userCols, xType } from './cols.jsx'
-import { first, fromOptions, onTab, sourcesType, srcAt, srcKey, srcList, srcOptions } from './src.jsx'
+import { ServerEdit, first, fromOptions, onTab, sourcesType, srcAt, srcKey, srcList, srcOptions } from './src.jsx'
 
 const pad = (n) => String(n).padStart(2, '0')
 const today = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
@@ -131,6 +131,14 @@ const def = {
         { k: 'after', label: tr('rb_t_after'), type: 'text', bulk: true, width: 160, col: { w: 90, min: 50 }, tone: 'dim', hint: tr('rb_t_after_hint') },
         { k: 'auto', label: tr('rb_t_auto'), type: 'check', col: 52, hint: tr('rb_t_auto_hint') },
         { k: 'timeout', label: tr('rb_t_timeout'), type: 'number', hint: tr('rb_t_timeout_hint') },
+        // The board may be on two servers: which one runs it.
+        { k: 'server', label: tr('rb_t_server'), type: 'text', bulk: true, col: { w: 80, min: 50, drop: 1000 }, tone: 'dim', edit: (p) => <ServerEdit {...p} /> },
+        { k: 'on_end', label: tr('rb_t_on_end'), type: 'check', hint: tr('rb_t_on_end_hint') },
+        // Only where the server has Kubernetes (LILAK_K8S_NAMESPACE).
+        { k: 'on', label: tr('rb_t_on'), type: 'select', default: '', options: [['', tr('rb_t_on_here')], ['k8s', 'Kubernetes']],
+          when: (t) => !!first.k8s && (t.kind || 'lilak') === 'lilak', hint: tr('rb_t_on_hint') },
+        ...[['cpu', '1'], ['memory', '4Gi']].map(([k, v]) => ({ k, label: tr(`rb_t_${k}`), type: 'text', width: 90, placeholder: v,
+          when: (t) => !!first.k8s && (t.kind || 'lilak') === 'lilak' && t.on === 'k8s', hint: tr(`rb_t_${k}_hint`) })),
       ] },
     // Where the runs come from: a tab of runs each, made, renamed and taken off here (a manager's).
     // Taking one off leaves its runs, in the last tab.
