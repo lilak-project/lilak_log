@@ -6,7 +6,7 @@ import './runboard.css'
 import { tr } from 'lilak-ui/i18n.jsx'
 import def from './def.jsx'
 import { begin } from './src.jsx'
-import { DaqCommands, KeepFresh, LogView, RunSettings, call } from './pipe.jsx'
+import { DaqCommands, KeepFresh, LogView, PipeTab, RunSettings, call } from './pipe.jsx'
 
 // The runs, every file they carry (racklist/uploads.jsx), the DAQ's buttons in the menu
 // and a task's output in a tab of its own (pipe.jsx).
@@ -15,6 +15,7 @@ const slots = {
   commands: (api) => <DaqCommands api={api} />,
   barTools: (api) => <KeepFresh reload={api.reload} />,
   settings: (api) => <RunSettings api={api} />,
+  editors: { pipe: (tab, api) => <PipeTab key={tab.id} tab={tab} api={api} /> },
   views: { log: (tab) => <LogView tab={tab} /> },
 }
 // The board's sources decide the runs' tabs, so they are asked first (and written from the project's

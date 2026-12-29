@@ -106,7 +106,7 @@ function useArm() {
 const RAN = new Set(['ok', 'failed'])
 
 /** One task's cell on a run's row: run (▶, or ✓/✗ when it ran — asks before running again;
- *  ■ while it runs or waits its turn), viewer (its .root in data_viewer), info (the run's editor). */
+ *  ■ while it runs or waits its turn), viewer (its .root in data_viewer), info (this task's account and log, PipeTab). */
 export function PipeCell({ r, ctx, i, inInfo = false }) {
   const t = taskAt(ctx.doc, i)
   const st = (t && r.pipe?.[t.id]) || {}
@@ -137,8 +137,8 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
     }
     return (
       <span className="rb-chip">
-        <button type="button" className={refused ? 'bad' : ''} disabled={sending || !!there} title={there ? tr('rb_pipe_there', there) : refused || tr('rb_pipe_scope')} onClick={open}>
-          {sending ? '… ' : refused ? <><Ico name="warning" />{' '}</> : ''}scope</button>
+        {/* always the one word, so its width stays: pulsing while it opens, red when refused (the title and the footer say why) */}
+        <button type="button" className={refused ? 'bad' : ''} aria-busy={sending} disabled={sending || !!there} title={there ? tr('rb_pipe_there', there) : refused || tr('rb_pipe_scope')} onClick={open}>scope</button>
       </span>
     )
   }
@@ -188,7 +188,7 @@ export function PipeCell({ r, ctx, i, inInfo = false }) {
       {run}
       <button type="button" disabled={!root} title={root ? `${tr('rb_pipe_view')} — ${st.output}` : made ? tr('rb_pipe_made_there', made) : tr('rb_pipe_noview')}
         onClick={(e) => { hush(e); toViewer(st.output) }}>{tr('rb_pipe_btn_viewer')}</button>
-      {!inInfo && <button type="button" title={tr('rb_pipe_info')} onClick={(e) => { hush(e); ctx.openItem?.(r.id) }}>{tr('rb_pipe_btn_info')}</button>}
+      {!inInfo && <button type="button" title={tr('rb_pipe_info')} onClick={(e) => { hush(e); ctx.openEdit?.({ id: `pipe:${r.id}:${t.id}`, kind: 'pipe', who: r.id, task: t.id, label: `${r.run} · ${t.name}` }) }}>{tr('rb_pipe_btn_info')}</button>}
     </span>
   )
 }
@@ -272,8 +272,16 @@ const took = (a, b) => {
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
 }
 
-/** The run's editor: every task — what it runs, on what, for this run, and how it went. */
-export function PipeInfo({ rec: form, ctx }) {
+/** What a cell's info opens: that one task's account for that run, and its output below. */
+export function PipeTab({ tab, api }) {
+  const p = { rec: { id: tab.who }, ctx: { ...api, say: api.setNote }, only: tab.task }
+  const known = api.doc?.runs?.some((r) => r.id === tab.who) && api.doc.tasks?.some((t) => t.id === tab.task)
+  if (!known) return <div className="rb-pipetab rl-dim">{tr('rb_pipe_gone')}</div>
+  return <div className="rb-pipetab"><PipeInfo {...p} /><PipeLogs {...p} /></div>
+}
+
+/** The run's editor: every task (`only`: that one) — what it runs, on what, for this run, and how it went. */
+export function PipeInfo({ rec: form, ctx, only }) {
   const tasks = chain(ctx?.doc?.tasks)
   // The document's copy, not the form's: `pipe` is the backend's and changes while the editor is open.
   const rec = ctx?.doc?.runs?.find((x) => x.id === form?.id) || form
@@ -283,7 +291,7 @@ export function PipeInfo({ rec: form, ctx }) {
   return (
     <div className="rb-info">
       {tasks.map((t, i) => {
-        if (!fits(rec, t)) return null
+        if (only ? t.id !== only : !fits(rec, t)) return null
         const st = rec.pipe?.[t.id] || {}
         const rows = t.kind === 'scope' ? [[tr('rb_t_kind'), t.kind], [tr('rb_t_input'), fill(t.input, num)]] : [
           [tr('rb_i_state'), st.state ? `${tr(`rb_st_${st.state}`)}${st.state === 'failed' && failWhy(st, true) ? ` — ${failWhy(st, true)}` : ''}` : tr('rb_st_none')],
@@ -312,10 +320,10 @@ export function PipeInfo({ rec: form, ctx }) {
 const failWhy = (st, here = false) => [st.stopped ? tr('rb_pipe_stopped', st.stopped) : st.timeout ? tr('rb_pipe_timeout')
   : st.lost ? tr('rb_pipe_lost') : here ? '' : st.why || '', !here && tr('rb_pipe_log')].filter(Boolean).join(' · ')
 
-/** The run's editor: the output of every task that ran for it, read again while one runs. */
-export function PipeLogs({ rec: form, ctx }) {
+/** The run's editor: the output of every task (`only`: that one) that ran for it, read again while one runs. */
+export function PipeLogs({ rec: form, ctx, only }) {
   const rec = ctx?.doc?.runs?.find((x) => x.id === form?.id) || form
-  const ran = chain(ctx?.doc?.tasks).filter((t) => { const s = rec?.pipe?.[t.id]?.state; return s && s !== 'queued' })
+  const ran = chain(ctx?.doc?.tasks).filter((t) => { const s = rec?.pipe?.[t.id]?.state; return s && s !== 'queued' && (!only || t.id === only) })
   if (!rec?.id) return null
   if (!ran.length) return <span className="rl-dim">{tr('rb_pipe_nologs')}</span>
   return (

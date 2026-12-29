@@ -25,12 +25,14 @@ const bytes = (n) => (!n ? '' : n < 1e6 ? `${Math.round(n / 1e3)} kB` : n < 1e9 
 // ponytail: a fixed number of task columns (racklist's columns are declared, not read from the document);
 // raise SLOTS if a pipeline grows past it.
 const SLOTS = 8
+// As wide as its buttons (run view info; scope has one), or its name where that is longer: drawn in pipe.jsx, .rb-chip.
+const pipeW = (t) => { const n = 7.7 * (t?.name || '').length; return Math.ceil(t?.kind === 'scope' ? Math.max(68, n + 26) : Math.max(176, n + 60)) }
 const pipeCols = Array.from({ length: SLOTS }, (_, i) => ({
   k: `pipe${i}`, label: `${tr('rb_task')} ${i + 1}`, edit: false, search: false,
   get: (r, c) => r.pipe?.[taskAt(c?.doc, i)?.id]?.state || '',
   cell: (r, c) => <PipeCell r={r} ctx={c} i={i} />,
   // On a source's tab, the tasks for that source (and those for every one).
-  col: { w: 170, min: 60, when: (tab, { doc }) => { const t = taskAt(doc, i); return !!t && onTab(t, srcOf(tab, doc)) }, label: ({ doc }) => taskAt(doc, i)?.name || '', id: ({ doc }) => taskAt(doc, i)?.id,
+  col: { w: ({ doc }) => pipeW(taskAt(doc, i)), min: 60, cls: 'rb-pipe', when: (tab, { doc }) => { const t = taskAt(doc, i); return !!t && onTab(t, srcOf(tab, doc)) }, label: ({ doc }) => taskAt(doc, i)?.name || '', id: ({ doc }) => taskAt(doc, i)?.id,
     head: (h) => <PipeHead i={i} h={h} /> },
 }))
 /** The runs in a tab per source, and the ones of none of them in a last tab, there only while there are

@@ -1,13 +1,14 @@
 /* The pipeline's chips on a run's row (pipe.jsx), and a task's output tab. RACK tokens only. */
 .rb-chip, .rb-chip > button {
   font: inherit; font-size: var(--rk-fs); line-height: 1.5; padding: 0 5px; white-space: nowrap;
-  border: 1px solid var(--rk-edge); border-radius: 3px; background: var(--rk-panel); color: var(--rk-ink); cursor: pointer;
+  border: 1px solid var(--rk-edge); border-radius: 0; background: var(--rk-panel); color: var(--rk-ink); cursor: pointer;
 }
 .rb-chip { display: inline-flex; gap: 2px; padding: 0; border: 0; background: none; }
 .rb-log { margin: 0; padding: 8px 10px; font: var(--rk-fs-sub)/1.45 var(--font-mono); white-space: pre-wrap;
   overflow: auto; height: 100%; box-sizing: border-box; color: var(--rk-ink); background: var(--rk-panel); }
 /* A task's column: [run] [view] [info], each with its own edge; run wears what happened (✓ ok, ✗ bad, ■ running, again?). */
 .rb-chip > button:disabled { color: var(--rk-mute); cursor: default; }
+.rb-chip > button[aria-busy="true"] { animation: rl-skel-pulse 1s ease-in-out infinite; }
 .rb-chip > button.ok { color: #15803d; }
 .rb-chip > button.bad { color: var(--rk-danger); }
 .rb-chip > button.run { color: #b45309; }
@@ -17,12 +18,19 @@
 .rb-chip > button.far { font-variant-numeric: tabular-nums; background-image: linear-gradient(90deg, #fcd9a8 var(--far), transparent var(--far)); }
 .rb-chip > button.arm, .rb-head.arm { color: #fff; background: #b45309; border-color: #b45309; }
 .rb-head { font: inherit; font-size: var(--rk-fs); line-height: 1.3; padding: 0 5px; cursor: pointer;
-  border: 1px solid var(--rk-edge); border-radius: 3px; background: var(--rk-panel); color: var(--rk-ink); }
+  border: 1px solid var(--rk-edge); border-radius: 0; background: var(--rk-panel); color: var(--rk-ink); }
 /* A notch under the row (26px), so the edge is not cut off at top or bottom. */
 .rb-chip > button, .rb-head { box-sizing: border-box; height: calc(var(--rk-row) - 6px); line-height: calc(var(--rk-row) - 8px);
   font-size: var(--rk-fs); vertical-align: middle; }
 .rb-head { height: var(--rk-ctl); line-height: calc(var(--rk-ctl) - 2px); }      /* the head is a bar: as a bar's button */
 .rb-head:disabled { color: var(--rk-mute); cursor: default; }
+/* run and view in a pale blue while they can be pressed, run in a pale green once it ran well (info and scope stay plain). */
+.rb-chip > button:is(:first-child, :nth-child(2)):not(:only-child, :disabled, .run, .arm) { --tint: #eff6ff; --rim: #93c5fd; --over: #dbeafe; background: var(--tint); border-color: var(--rim); }
+.rb-chip > button:is(:first-child, :nth-child(2)):not(:only-child, :disabled, .run, .arm, .ok, .bad) { color: var(--rk-cite-t); }
+.rb-chip > button.ok:first-child:not(:only-child, :disabled, .run, .arm) { --tint: #f0fdf4; --rim: #86efac; --over: #dcfce7; }
+.rb-chip > button:is(:first-child, :nth-child(2)):not(:only-child, :disabled, .run, .arm):hover { background: var(--over); border-color: currentColor; }
+.rb-pipetab { padding: 10px 12px; overflow: auto; display: grid; gap: 12px; align-content: start; }
+.rb-pipetab .rb-info .rb-log { max-height: 60vh; }
 /* Buttons look pressable: the pointer over one darkens it and draws its edge, as RACK's .rl-btn does. */
 .rb-chip > button:hover:not(:disabled), .rb-head:hover:not(:disabled) { background: var(--rk-gut); border-color: var(--rk-ink); }
 .rb-chip > button.arm:hover, .rb-head.arm:hover { background: #92400e; border-color: #92400e; }
@@ -52,3 +60,12 @@ pre.rb-ro { font-family: var(--font-mono); font-size: var(--rk-fs-sub); }
 .rb-srcs > div { display: flex; gap: 8px; align-items: center; }
 .rb-srcs > div > span { min-width: 120px; }
 .rb-srcs > p { margin: 2px 0 0; display: flex; flex-wrap: wrap; gap: 6px; }
+/* The pipeline's columns, apart from the run's own: a dark head and a line on both sides all the way down, no colour of
+   their own under the buttons, whose colours say something. Buttons are never cut with a "…" (it showed as a dot). */
+.rb-pipe { border-right: 1px solid var(--rk-mute); text-overflow: clip; }
+.rl-c:not(.rb-pipe) + .rb-pipe { border-left: 1px solid var(--rk-mute); }
+/* !important: a column being dragged is given the panel's white, where these words would not be seen. */
+.rl-head .rb-pipe { background: #475569 !important; }
+.rl-head .rb-pipe, .rl-head .rb-pipe :is(.rl-sort, .rl-arrow) { color: #fff; }
+.rl-head .rb-pipe .rl-sort:hover { background: #334155; }
+.rl-head .rb-pipe .rl-facet.on { text-decoration: underline; }
