@@ -9,6 +9,9 @@
 # not the same as at the start -> the run is still being written; a file missing or shorter here -> it did not all come.
 # Only when neither, $RAW_TO/copied/run_0480.txt is written, the list of the files: the task's `output`.
 #
+# A run the DAQ wrote straight into $RAW_TO (a NAS both see) has nothing to be copied: its files here are
+# looked at twice, RAW_SETTLE apart, and listed as they are.
+#
 # Settings: ~/.config/runboard/pull_run.conf (or PULL_RUN_CONF), as pull_run.conf.example beside this.
 set -euo pipefail
 export LC_ALL=C
@@ -41,7 +44,19 @@ if command -v flock >/dev/null; then
 fi
 
 before=$(list "$RAW_FROM") || fail "cannot read the list at $RAW_FROM"
-[ -n "$before" ] || fail "no files of $name at $RAW_FROM"
+if [ -z "$before" ]; then
+  here=$(list "$RAW_TO")
+  [ -n "$here" ] || fail "no files of $name at $RAW_FROM"
+  rm -f "$done_file"
+  echo "not at $RAW_FROM, but here already: written here by the DAQ"
+  for d in $RAW_DIRS; do [[ "$here" == *" $d/"* ]] || echo "note: nothing of this run in $d/ here"; done
+  sleep "$RAW_SETTLE"
+  [ "$here" = "$(list "$RAW_TO")" ] || fail "the files here still change (the run goes on?): not done" 3
+  echo "$here" > "$done_file.tmp"
+  mv "$done_file.tmp" "$done_file"
+  echo "done: $done_file"
+  exit 0
+fi
 rm -f "$done_file"
 t0=$SECONDS
 echo "$before" | awk '{ n++; s += $1 } END { printf "%d files, %.2f GB\n", n, s / 1e9 }'

@@ -58,6 +58,10 @@ assert "--bwlimit=50000" in (d / "calls").read_text()
 # again, and it goes wrong: the old mark does not stand for it
 rc, out = go(SPOIL="grow")
 assert rc == 3 and not mark.exists(), out
+# written there by the DAQ itself (a NAS): nothing to copy, listed as it is
+(dst / "cobo0" / "run_0500.dat.a").write_text("nas\n")
+rc, out = go("500")
+assert rc == 0 and "written here by the DAQ" in out and (dst / "copied" / "run_0500.txt").read_text().split()[-1] == "cobo0/run_0500.dat.a", out
 # nothing of that run, no number, no settings, no limit
 assert go("999")[0] == 1 and "no files" in go("999")[1]
 assert go("4;ls")[0] == 1 and go(conf=d / "none")[0] == 1
