@@ -75,7 +75,7 @@ export default {
   rb_pipe_asked_n: (t, n, s) => `${t}: ${n} runs asked of ${s}.`,
   rb_set_accept: "Presses from another server",
   rb_set_accept_from: (s) => `run here what is pressed on ${s}`,
-  rb_set_accept_hint: (o, s) => `On: a task a manager presses on ${o}'s runboard runs on ${s}, if ${s} is the task's server. Kept on this server only, not synced.`,
+  rb_set_accept_hint: (o, s) => `On: a task a manager presses on ${o}'s runboard runs on ${s}, if ${s} is the task's server. Which file a task runs is in its definition, which is synced and can be changed on ${o} too. So while this is on, a manager of ${o}'s portal can run any script on ${s} in the folders runboard is approved for. Turn it on only if you trust ${o}'s managers. This setting is kept on this server only, not synced.`,
   rb_pipe_made_there: (s) => `The output is on ${s}.`,
   rb_i_job: "Kubernetes job",
   rb_set_max_k8s: "Kubernetes jobs at once",
