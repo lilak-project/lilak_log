@@ -10,6 +10,7 @@ import { portalUser } from 'racklist'
 import { FlowLink, inFlow, PipeCell, PipeHead, PipeInfo, PipeLogs, taskAt } from './pipe.jsx'
 import { ColumnValues, TYPES, userCols, xType } from './cols.jsx'
 import { ServerEdit, first, fromOptions, onTab, sourcesType, srcAt, srcKey, srcList, srcOptions } from './src.jsx'
+import { FromEdit, NpProjects, SrcDo, SrcGroup, SrcLast, SrcNow, SrcState, SrcWhere, npType, srcCount } from './sources.jsx'
 
 const pad = (n) => String(n).padStart(2, '0')
 const today = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
@@ -142,13 +143,22 @@ const def = {
         ...[['cpu', '1'], ['memory', '4Gi']].map(([k, v]) => ({ k, label: tr(`rb_t_${k}`), type: 'text', width: 90, placeholder: v,
           when: (t) => !!first.k8s && (t.kind || 'lilak') === 'lilak' && t.on === 'k8s', hint: tr(`rb_t_${k}_hint`) })),
       ] },
-    // Where the runs come from: a tab of runs each, made, renamed and taken off here (a manager's).
+    // Where the runs come from: a tab of runs each, made, renamed, read from and taken off here (a manager's).
     // Taking one off leaves its runs, in the last tab.
     { k: 'sources', label: tr('rb_tab_sources'), noun: tr('rb_f_source'), count: false, rowLabel: (s) => s.name || tr('rb_f_source'),
       fields: [
-        { k: 'name', label: tr('rb_c_name'), type: 'text', required: true, width: 200, col: { w: 160, min: 60 }, tone: 'ink' },
-        { k: 'from', label: tr('rb_s_from'), type: 'select', required: true, default: '', options: fromOptions, col: { w: 140, min: 60 }, tone: 'dim',
-          hint: tr('rb_s_from_hint') },
+        { k: 'name', label: tr('rb_c_name'), type: 'text', required: true, width: 200, col: { w: 120, min: 60 }, tone: 'ink' },
+        // The service (`from`), its project (`at`) and the group they stand in: chosen from what the portal lists (sources.jsx).
+        { k: 'from', label: tr('rb_s_from'), type: 'select', default: '', options: fromOptions, col: { w: 170, min: 80 }, tone: 'dim',
+          cell: (r) => <SrcWhere rec={r} />, edit: (p) => <FromEdit {...p} />, hint: tr('rb_s_from_hint') },
+        { k: 'at', type: 'text', edit: false },
+        { k: 'projects', label: tr('rb_s_np'), type: npType, when: (r) => r.from === 'nptool_runner', edit: (p) => <NpProjects {...p} />, hint: tr('rb_s_np_hint') },
+        { k: 'state', label: tr('rb_s_state'), store: false, edit: false, col: { w: 90, min: 50 }, cell: (r) => <SrcState rec={r} /> },
+        { k: 'do', label: tr('rb_s_do'), store: false, col: { w: 190, min: 80 }, cell: (r, c) => <SrcDo rec={r} ctx={c} say={c.say} />,
+          when: (r) => !!r.from, edit: (p) => <SrcNow {...p} /> },
+        { k: 'last', label: tr('rb_s_last'), store: false, edit: false, col: { w: 210, min: 60, drop: 1000 }, tone: 'dim', cell: (r) => <SrcLast rec={r} /> },
+        { k: 'nruns', label: tr('rb_s_count'), store: false, edit: false, col: { w: 60, min: 40 }, tone: 'dim', cell: (r, c) => srcCount(r, c.doc) },
+        { k: 'group', label: tr('rb_s_group'), store: false, edit: false, col: { w: 130, min: 60 }, tone: 'dim', cell: (r) => <SrcGroup rec={r} /> },
       ] },
     // Columns a person makes for the runs: made, renamed, deleted here; filled in each run's editor.
     { k: 'columns', label: tr('rb_tab_cols'), noun: tr('rb_col'), unit: tr('rb_unit_cols'), count: false, pick: true, rowLabel: (c) => c.name || tr('rb_col'),

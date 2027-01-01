@@ -7,9 +7,11 @@ re-run with --sync after changing them there rather than editing this.
 The document is stored whole and versioned; a save edited from an older version
 is refused with 409. Every save keeps what it replaces (keep_days).
 
-POST /api/import/ganil_daq fills runs from the GANIL DAQ monitor of this
-project's share set (its GET /api/runs, read only): one row per run number, from
-its last attempt. With "follow" on, every FOLLOW_S seconds the newest ones are
+POST /api/import/ganil_daq fills runs from this portal's GANIL DAQ monitor (its
+GET /api/runs, read only): one row per run number, from its last attempt. It is
+read when it is in this project's share set, or when a manager put it among the
+sources here (.reads.json); nptool_runner's runs are read by the page, as the
+person who presses (sources.jsx). With "follow" on, every FOLLOW_S seconds the newest ones are
 read again, so a run started or stopped there shows here by itself.
 The pipeline (pipeline.py) runs each run's tasks.
 """
@@ -17,6 +19,7 @@ import copy
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.request
@@ -48,7 +51,15 @@ def guard(me: dict, new: dict, cur: dict) -> None:
     froms = [s.get("from") for s in new.get("sources") or [] if isinstance(s, dict) and s.get("from")]
     if len(froms) != len(set(froms)):            # one tab would show the other's runs
         raise HTTPException(400, say("같은 곳에서 오는 소스가 이미 있습니다.", "There is a source from there already.", me.get("lang")))
+    for s in new.get("sources") or []:
+        if isinstance(s, dict) and not (isinstance(s.get("at") or "", str) and re.fullmatch(r"[\w.-]*", s.get("at") or "")):
+            raise HTTPException(400, say("소스의 프로젝트 이름이 올바르지 않습니다.", "Not a usable project name for a source.", me.get("lang")))
     if is_manager(me):
+        # The DAQ put among the sources by a manager here: read on this server, in the share set or not.
+        # Taken off: no longer. A source that came by the sync is not put here, nor one another service writes.
+        had, has = (any(isinstance(s, dict) and s.get("from") == "ganil_daq" for s in d.get("sources") or []) for d in (cur, new))
+        if had != has and not me.get("via"):
+            _allow("ganil_daq", has)
         return
     pipes = lambda d: {str(r.get("id")): r.get("pipe") for r in d.get("runs") or [] if isinstance(r, dict)}  # noqa: E731
     new_p, cur_p = pipes(new), pipes(cur)
@@ -90,6 +101,8 @@ def _set() -> dict:
 
 # The services runs are read from: source key -> (service, the name its tab gets).
 FROM = {"ganil_daq": (DAQ, "GANIL DAQ"), "nptool_runner": ("nptool_runner", "nptool")}
+READS = DATA / ".reads.json"            # {"ganil_daq": true}: put among the sources by a manager on this server. Not synced
+LAST = DATA / ".read.json"              # {source key: {at, added, updated, error}}: the last time each was read here. Not synced
 SEEDED = DATA / "sources.seeded"        # the board's sources are a person's to edit from here on
 
 
@@ -112,30 +125,82 @@ def _sources() -> list:
         return have
 
 
-def _reads(key: str) -> bool:
-    """May this board read runs from that service? In its project's share set, and not taken off its sources."""
-    return FROM[key][0] in _set() and any(s.get("from") == key for s in _sources())
+def _kept(f: Path) -> dict:
+    try:
+        got = json.loads(f.read_text(encoding="utf-8"))
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
-def _in_set() -> bool:
-    return _reads("ganil_daq")
+_keep_lock = threading.Lock()
+
+
+def _keep(f: Path, key: str, v) -> None:
+    with _keep_lock:
+        DATA.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps({**_kept(f), key: v}), encoding="utf-8")
+        tmp.replace(f)
+
+
+def _allow(key: str, on: bool) -> None:
+    _keep(READS, key, on)
+
+
+def _was_read(key: str, added: int = 0, updated: int = 0, error: str = "") -> None:
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    was = _kept(LAST).get(key) or {}             # an error keeps when it last went well
+    _keep(LAST, key, {**was, "error": error, "tried": now} if error else {"at": now, "added": added, "updated": updated})
+
+
+def _source(key: str) -> dict | None:
+    return next((s for s in _sources() if s.get("from") == key), None)
+
+
+def _reads_daq() -> bool:
+    """May this board read the DAQ here? Among its sources, and in its project's share set or put there by a
+    manager on this server (the DAQ is read by the backend, so no person's right to it is asked on the way)."""
+    return _source("ganil_daq") is not None and (DAQ in _set() or _kept(READS).get("ganil_daq") is True)
+
+
+def _daq_port() -> int | None:
+    try:
+        return int((ROOT / DAQ / ".port").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _daq_state() -> str:
+    """none (not on this portal) · ask (a source, not allowed on this server) · off · on"""
+    if not (ROOT / DAQ / "service.json").is_file() and _daq_port() is None:
+        return "none"
+    if _source("ganil_daq") is not None and not _reads_daq():
+        return "ask"
+    try:
+        socket.create_connection(("127.0.0.1", _daq_port() or 0), timeout=0.5).close()
+        return "on"
+    except OSError:
+        return "off"
+
+
+NO_DAQ = lambda: say("GANIL DAQ가 이 런보드의 소스가 아니거나, 이 서버에서 읽도록 허락되지 않았습니다.",  # noqa: E731
+                     "The GANIL DAQ is not a source of this board, or not allowed on this server.")
 
 
 def _daq_runs(limit: int = 5000) -> dict:
     """The DAQ monitor's run attempts, newest first. Reached at the port the portal
     wrote for it, as every portal service is (the service binds 127.0.0.1)."""
-    if not _in_set():
-        raise HTTPException(409, f"{DAQ} is not a source of this board, or not in its project's share set")
-    root = ROOT
-    try:
-        port = int((root / DAQ / ".port").read_text().strip())
-    except (OSError, ValueError):
-        raise HTTPException(503, f"{DAQ} is not running on this portal") from None
+    if not _reads_daq():
+        raise HTTPException(409, NO_DAQ())
+    port = _daq_port()
+    if port is None:
+        raise HTTPException(503, say("이 포털에 GANIL DAQ 모니터가 켜져 있지 않습니다.", "The GANIL DAQ monitor is not running on this portal."))
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs?limit={limit}", timeout=15) as r:
             return json.load(r)
     except Exception as err:  # noqa: BLE001 -- down, restarting, not a DAQ
-        raise HTTPException(502, f"{DAQ} did not answer: {err}") from None
+        raise HTTPException(502, say(f"GANIL DAQ 모니터가 답하지 않습니다: {err}", f"The GANIL DAQ monitor did not answer: {err}")) from None
 
 
 def _row(a: dict, run_dir: str) -> dict:
@@ -181,7 +246,12 @@ def merge(runs: list, attempts: list, run_dir: str, want: set | None = None) -> 
 
 
 def _import(who: str, want: set | None = None, limit: int = 5000) -> dict:
-    got = _daq_runs(limit)
+    try:
+        got = _daq_runs(limit)
+    except HTTPException as e:
+        if e.status_code != 409:
+            _was_read("ganil_daq", error=str(e.detail))
+        raise
     with DOC.lock:
         cur = DOC.read()
         new = copy.deepcopy(cur)
@@ -189,6 +259,7 @@ def _import(who: str, want: set | None = None, limit: int = 5000) -> dict:
         if added or updated:
             DOC.to_ids(new)
             DOC.write(new, who, replaces=cur)
+    _was_read("ganil_daq", added, updated)
     found = PIPE.scan() if added else 0          # a new run whose outputs were made already
     return {"added": added, "updated": updated, "found": found}
 
@@ -245,17 +316,35 @@ def _start() -> None:
 
 @app.get("/api/import/sources")
 def import_sources(_: dict = Depends(signed_in)) -> dict:
-    """The board's sources, whether a run is of none of them (`rest`), what it may read runs from (the DAQ;
-    nptool_runner's project) and whether it follows the DAQ. And this server's name, whether it has Kubernetes,
+    """The board's sources, whether a run is of none of them (`rest`), what this project's share set has of the
+    services runs are read from (`set`), how the DAQ stands (`daq`, _daq_state), whether it is followed, and when
+    each source was last read here (`read`). And this server's name, whether it has Kubernetes,
     whether tasks run on another one too (`shared`: the page reads what the sync brings), which others there
     are, and whose presses it runs (`accepts`)."""
-    have, doc = _sources(), DOC.read()
+    have, doc, in_set = _sources(), DOC.read(), _set()
     keys = {s.get("from") or s.get("id") for s in have}
     return {"sources": have, "rest": any((r.get("source") or "manual") not in keys for r in doc.get("runs") or []),
             "server": PIPE.here, "k8s": k8s_ok(), "shared": any(PIPE.other(t) for t in doc.get("tasks") or []),
             "others": PIPE.others(), "accepts": PIPE.accepts(),
-            "ganil_daq": _in_set() and (ROOT / DAQ / ".port").is_file(), "follow": _following(),
-            "nptool": _set().get("nptool_runner") or "" if _reads("nptool_runner") else ""}
+            "set": {k: in_set[svc] for k, (svc, _n) in FROM.items() if svc in in_set},
+            "daq": _daq_state(), "follow": _following(), "read": _kept(LAST)}
+
+
+@app.post("/api/import/allow")
+def import_allow(me: dict = Depends(manager)) -> dict:
+    """Read the DAQ on this server: for a source another server's sync brought."""
+    if me.get("via") or _source("ganil_daq") is None:
+        raise HTTPException(409, NO_DAQ())
+    _allow("ganil_daq", True)
+    return {"daq": _daq_state()}
+
+
+@app.post("/api/import/read")
+def import_read(body: dict = Body(...), _: dict = Depends(manager)) -> dict:
+    """The page read nptool_runner's runs (as the person, through the portal): when, and how it went."""
+    n = lambda k: int(body.get(k) or 0)  # noqa: E731
+    _was_read("nptool_runner", n("added"), n("updated"), str(body.get("error") or "")[:300])
+    return {"read": _kept(LAST)}
 
 
 @app.post("/api/import/ganil_daq")
@@ -269,8 +358,8 @@ def import_ganil_daq(body: dict = Body(default={}), me: dict = Depends(signed_in
 def import_follow(body: dict = Body(...), _: dict = Depends(manager)) -> dict:
     """Follow the DAQ (fill new runs by themselves) on or off."""
     on = bool(body.get("on"))
-    if on and not _in_set():
-        raise HTTPException(409, f"{DAQ} is not a source of this board, or not in its project's share set")
+    if on and not _reads_daq():
+        raise HTTPException(409, NO_DAQ())
     DATA.mkdir(parents=True, exist_ok=True)
     FOLLOW.write_text(json.dumps({"ganil_daq": on}))
     FOLLOW_OLD.unlink(missing_ok=True)

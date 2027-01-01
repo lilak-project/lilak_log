@@ -69,3 +69,15 @@ pre.rb-ro { font-family: var(--font-mono); font-size: var(--rk-fs-sub); }
 .rl-head .rb-pipe, .rl-head .rb-pipe :is(.rl-sort, .rl-arrow) { color: #fff; }
 .rl-head .rb-pipe .rl-sort:hover { background: #334155; }
 .rl-head .rb-pipe .rl-facet.on { text-decoration: underline; }
+
+/* The sources tab (sources.jsx): a source's state, its buttons, and the list a source is chosen from. */
+.rb-src-st::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 5px; background: var(--rk-mute); }
+.rb-src-st.on::before { background: #15803d; }
+.rb-src-st:is(.off, .none)::before { background: var(--rk-danger); }
+.rb-src-st.ask::before { background: #b45309; }
+.rb-chip.rb-src-do > button:first-child:not(:only-child) { min-width: 0; }
+.rb-src-now { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; font-size: var(--rk-fs); }
+.rb-from { display: grid; gap: 4px; width: 100%; max-width: 620px; }
+.rb-from > .rl-btn { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) 84px; gap: 8px; align-items: center; width: 100%; height: 28px; text-align: left; }
+.rb-from > .rl-btn > * { overflow: hidden; text-overflow: ellipsis; }
+.rb-from > .rl-btn[aria-checked="true"] { background: var(--rk-hover); box-shadow: inset 4px 0 0 var(--rk-cite-t); }

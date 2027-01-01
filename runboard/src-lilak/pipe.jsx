@@ -1,6 +1,6 @@
 /**
  * The pipeline on the runs' table — a column per task, each cell [run][view][info] — the run's
- * editor's account of every task, and the DAQ buttons in the menu.
+ * editor's account of every task. (Reading the sources: sources.jsx.)
  *
  *   run: ▶ never ran · ✓/✗ ran (asks before running again) · ■ while it runs or waits its turn ·
  *   greyed: not yet (the title says why). The backend decides again when it is pressed (why_not).
@@ -11,7 +11,7 @@ import { PORTAL_BASE, RackField, RackSwitch, SettingCard, authHeaders, isManager
 import { elsewhere, first, fits } from './src.jsx'
 import { Ico } from 'racklist/iconbutton.jsx'
 
-const ask = async (url, body) => {
+export const ask = async (url, body) => {
   const r = await fetch(url, body === undefined ? { headers: authHeaders() }
     : { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   const j = await r.json().catch(() => ({}))
@@ -385,58 +385,4 @@ export function mergeNp(runs, got, now = new Date().toISOString()) {
     }
   }
   return { runs: out, added, updated }
-}
-
-/** Draws nothing: while the board follows the DAQ (or is on two servers), the open page reads the document again too, so a run
- *  the backend filled in shows by itself. Asked first, so a backend that is down is not an error on the page. */
-export function KeepFresh({ reload }) {
-  const now = useRef(reload)
-  now.current = reload
-  useEffect(() => {
-    const look = () => { if (!document.hidden) call('import/sources').then((s) => { if (s.follow || s.shared) now.current?.() }).catch(() => {}) }
-    const t = setInterval(look, 15000)
-    document.addEventListener('visibilitychange', look)      // back on this tab: at once
-    return () => { clearInterval(t); document.removeEventListener('visibilitychange', look) }
-  }, [])
-  return null
-}
-
-/** The menu's: fill runs from the DAQ or the nptool_runner of this project's set, follow the DAQ,
- *  find what was made already. */
-export function DaqCommands({ api }) {
-  const [src, setSrc] = useState(null)
-  const [busy, setBusy] = useState(false)
-  const sources = JSON.stringify(api.doc?.sources || [])      // one taken off takes its button along
-  useEffect(() => { call('import/sources').then(setSrc).catch(() => setSrc({})) }, [sources])
-  const go = (fn) => async () => {
-    setBusy(true)
-    try { await fn() } catch (e) { api.setNote?.(e.message) } finally { setBusy(false) }
-  }
-  const pull = go(async () => {
-    const j = await call('import/ganil_daq', {})
-    api.setNote?.(tr('rb_daq_done', j.added, j.updated))
-    api.reload?.()
-  })
-  const follow = go(async () => setSrc({ ...src, ...(await call('import/follow', { on: !src.follow })) }))
-  const np = src?.nptool
-  const pullNp = go(async () => {
-    const m = mergeNp(api.doc?.runs || [], await ask(`/pp/nptool_runner/${np}/api/np/runs`))
-    if (m.added || m.updated) { if (!(await api.commit({ runs: m.runs }))) return }
-    api.setNote?.(tr('rb_daq_done', m.added, m.updated))
-  })
-  const scan = go(async () => {
-    const j = await call('pipeline/scan', {})
-    api.setNote?.(tr('rb_pipe_found', j.found))
-    api.reload?.()
-  })
-  return (
-    <>
-      {src?.ganil_daq && <button type="button" className="rl-btn" disabled={busy} onClick={pull} title={tr('rb_daq_pull_hint')}>{tr('rb_daq_pull')}</button>}
-      {src?.ganil_daq && isManager() && (
-        <button type="button" className="rl-btn" disabled={busy} onClick={follow} title={tr('rb_daq_follow_hint')}>
-          {src.follow ? tr('rb_daq_follow_on') : tr('rb_daq_follow_off')}</button>)}
-      {np && isManager() && <button type="button" className="rl-btn" disabled={busy} onClick={pullNp} title={tr('rb_np_pull_hint')}>{tr('rb_np_pull')}</button>}
-      {!!api.doc?.tasks?.length && <button type="button" className="rl-btn" disabled={busy} onClick={scan} title={tr('rb_pipe_scan_hint')}>{tr('rb_pipe_scan')}</button>}
-    </>
-  )
 }
