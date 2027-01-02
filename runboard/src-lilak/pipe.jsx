@@ -41,7 +41,6 @@ const toViewer = (path) => openInService('data_viewer', linkProject('data_viewer
  *  with the index where its settings say), and the portal goes there: scope shows what it has open. */
 async function openRaw(r, t) {
   const { paths, project } = await call(`pipeline/raw?run=${encodeURIComponent(r.id)}&task=${encodeURIComponent(t.id)}`)
-  if (!project) throw new Error(tr('rb_scope_noset'))
   let indexAt = 'data'
   try { indexAt = JSON.parse(localStorage.getItem('scope-prefs') || '{}').indexAt || indexAt } catch { /* its default */ }
   await ask(`/pp/scope/${project}/api/open`, { paths, rootBranch: null, indexAt })
@@ -59,7 +58,6 @@ export function FlowLink({ t, run = '', say }) {
     setBad('')
     try {
       const { id, project } = await call(`pipeline/flow?task=${encodeURIComponent(t.id)}&run=${encodeURIComponent(run)}`)
-      if (!project) throw new Error(tr('rb_flow_noset'))
       try { sessionStorage.setItem('lilak_flow.board_next', id) } catch { /* the file opens without its board */ }
       openInService('lilak_flow', project, id)
     } catch (err) { setBad(err.message); say?.(`${t.name}: ${err.message}`) }

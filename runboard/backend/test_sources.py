@@ -90,4 +90,18 @@ last = main.import_sources({})["read"]["nptool_runner"]
 assert last["added"] == 2 and last["error"] == "no"                  # an error keeps when it last went well
 refused(lambda: main.guard({"m": True}, {"sources": [{"id": "n", "from": "nptool_runner", "at": "../x"}]}, {}), 400)
 main.guard({"m": True}, {"sources": [{"id": "n", "from": "nptool_runner", "at": "runs", "projects": ["a"]}]}, {})
+# what the raw and flow buttons open: the set's project, else the service's only one that is nobody's own
+refused(lambda: main._opens("scope"), 409)                           # no scope here
+for p in ("one", "mine", "_old"):
+    (root / "scope/projects" / p).mkdir(parents=True)
+(root / "scope/projects/mine/.owner").write_text("7")
+assert main._opens("scope") == "one"
+(root / "scope/projects/two").mkdir()
+refused(lambda: main._opens("scope"), 409)                           # several: said, not guessed
+sets({"runboard": "p", "scope": "two"})
+assert main._opens("scope") == "two"
+(root / "raw_1.root").write_text("x")
+t = {"id": "raw", "kind": "scope", "input": str(root / "raw_{run}.root")}
+put(tasks=[t], runs=[{"id": "1", "run": "1", "source": "ganil_daq"}])
+assert main.pipeline_raw("1", "raw", {})["project"] == "two"
 print("ok")

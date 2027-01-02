@@ -82,8 +82,6 @@ export default {
   rb_set_max_k8s_hint: "쿠버네티스 잡은 위의 수와 따로 셉니다. 이보다 많으면 나머지는 '대기'로 있습니다.",
   rb_flow_open: "이 작업의 파일을 lilak flow에서 열기",
   rb_flow_manager: "lilak flow는 매니저가 엽니다.",
-  rb_flow_noset: "이 프로젝트의 서비스 그룹에 lilak flow가 없습니다.",
-  rb_scope_noset: "이 프로젝트의 공유 묶음에 scope가 없습니다.",
   rb_daq_done: (a, u) => `런 ${a}개 추가, ${u}개 갱신`,
   rb_daq_follow_on: "자동채움 켜짐",
   rb_daq_follow_off: "자동채움 꺼짐",

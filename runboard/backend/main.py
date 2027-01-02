@@ -99,6 +99,22 @@ def _set() -> dict:
     return next((m for s in sets if (m := s.get("members") or {}).get("runboard") == PROJECT), {})
 
 
+def _opens(svc: str) -> str:
+    """The project of `svc` a button of the board opens: the share set's, else the service's only one. A project
+    with an owner is not counted: it is its owner's alone. The page opens it as the person who presses."""
+    try:
+        all_ = [d.name for d in (ROOT / svc / "projects").iterdir()
+                if d.is_dir() and d.name[0] not in "._" and not os.path.lexists(d / ".owner")]
+    except OSError:
+        all_ = []
+    if not (got := _set().get(svc) or (all_[0] if len(all_) == 1 else "")):
+        name = svc.replace("_", " ")
+        raise HTTPException(409, say(f"{name} 프로젝트가 여럿이라 어느 것을 열지 모릅니다. 쓸 것을 이 런보드의 그룹에 넣으세요.",
+                                     f"There are several {name} projects: put the one to open in this board's group.") if all_
+                            else say(f"이 포털에 열 수 있는 {name} 프로젝트가 없습니다.", f"This portal has no {name} project to open."))
+    return got
+
+
 # The services runs are read from: source key -> (service, the name its tab gets).
 FROM = {"ganil_daq": (DAQ, "GANIL DAQ"), "nptool_runner": ("nptool_runner", "nptool")}
 READS = DATA / ".reads.json"            # {"ganil_daq": true}: put among the sources by a manager on this server. Not synced
@@ -405,21 +421,21 @@ def pipeline_scan(_: dict = Depends(signed_in)) -> dict:
 
 @app.get("/api/pipeline/raw")
 def pipeline_raw(run: str, task: str, _: dict = Depends(signed_in)) -> dict:
-    """The raw files a `scope` task opens for a run, and the set's scope project to open them in."""
+    """The raw files a `scope` task opens for a run, and the scope project to open them in."""
     r, t = PIPE._find(DOC.read(), run, task)
     if t.get("kind") != "scope" or not fits(t, r):
         raise HTTPException(400, "not a scope task of this run")
-    return {"paths": raw(t, str(r.get("run") or "")), "project": _set().get("scope") or ""}
+    return {"paths": raw(t, str(r.get("run") or "")), "project": _opens("scope")}
 
 
 @app.get("/api/pipeline/flow")
 def pipeline_flow(task: str, run: str = "", _: dict = Depends(signed_in)) -> dict:
     """The task's LILAK file as lilak_flow knows it (`run`: the number its path is filled with), and the
-    set's lilak_flow project to open it in."""
+    lilak_flow project to open it in."""
     t = next((x for x in DOC.read().get("tasks") or [] if isinstance(x, dict) and x.get("id") == task), None)
     if t is None:
         raise HTTPException(404, say("그런 작업이 없습니다.", "No such task."))
-    return {"id": flow_id(t, run), "project": _set().get("lilak_flow") or ""}
+    return {"id": flow_id(t, run), "project": _opens("lilak_flow")}
 
 
 @app.get("/api/pipeline/progress")

@@ -82,8 +82,6 @@ export default {
   rb_set_max_k8s_hint: "Counted apart from the number above. The rest wait their turn.",
   rb_flow_open: "Open this task's file in lilak flow",
   rb_flow_manager: "A manager opens lilak flow.",
-  rb_flow_noset: "No lilak flow in this project's service group.",
-  rb_scope_noset: "No scope in this project's share set.",
   rb_daq_done: (a, u) => `${a} runs added, ${u} updated`,
   rb_daq_follow_on: "Auto-fill on",
   rb_daq_follow_off: "Auto-fill off",
